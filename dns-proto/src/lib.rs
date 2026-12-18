@@ -97,8 +97,13 @@ pub use opcode::Opcode;
 pub use question::QuestionRef;
 pub use rcode::ResponseCode;
 pub use record::{
-  A, Aaaa, CanonicalRdataForm, Cname, Dname, Hinfo, HinfoWrite, Mx, MxWrite, NameInput, Ns, Nsec,
-  NsecTypes, NsecWrite, Ptr, Rdata, RdataWrite, RecordRef, Serial, Soa, SoaWrite, Srv, SrvWrite,
-  Txt, TxtSegments, TxtWrite, TypeBitmap,
+  A, Aaaa, AlpnList, Caa, CaaWrite, CanonicalRdataForm, Cname, Dname, Dnskey, DnskeyWrite, Ds,
+  DsWrite, Hinfo, HinfoWrite, Ipv4Hints, Ipv6Hints, MandatoryKeys, Mx, MxWrite, NameInput, Naptr,
+  NaptrWrite, Ns, Nsec, Nsec3, Nsec3Param, Nsec3ParamWrite, Nsec3Write, NsecTypes, NsecWrite, Ptr,
+  Rdata, RdataWrite, RecordRef, Rrsig, RrsigWrite, SVC_PARAM_ALPN, SVC_PARAM_DOHPATH,
+  SVC_PARAM_ECH, SVC_PARAM_INVALID, SVC_PARAM_IPV4HINT, SVC_PARAM_IPV6HINT, SVC_PARAM_MANDATORY,
+  SVC_PARAM_NO_DEFAULT_ALPN, SVC_PARAM_PORT, Serial, Soa, SoaWrite, Srv, SrvWrite, Sshfp,
+  SshfpWrite, SvcParam, SvcParamWrite, SvcParams, Svcb, SvcbWrite, Tlsa, TlsaWrite, Tsig,
+  TsigWrite, Txt, TxtSegments, TxtWrite, TypeBitmap, UnknownSvcParam,
 };
 pub use rtype::{CompressionProfile, LeadNamesLayout, RdataCompression, ResourceType};

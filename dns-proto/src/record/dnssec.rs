@@ -1,0 +1,1144 @@
+//! Pure wire views and bare `no_alloc` encoders for DNSSEC and TSIG records
+//! (`DS`, `RRSIG`, `DNSKEY`, `NSEC3`, `NSEC3PARAM`, `TSIG`) with zero
+//! cryptography.
+
+use crate::{
+  builder::MessageBuilder,
+  error::{BufferTooShortDetail, EncodeError, ParseError, TrailingRdataDetail},
+  name::NameRef,
+  rcode::ResponseCode,
+  record::{
+    NameInput,
+    core::parse_character_string,
+    nsec::{TypeBitmap, encode_type_bitmap},
+  },
+  rtype::ResourceType,
+};
+use core::fmt;
+
+/// `DS` resource record view (Delegation Signer, RFC 4034 §5.1).
+///
+/// [`fmt::Debug`] is redacted and never prints raw digest octets.
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Ds<'a> {
+  key_tag: u16,
+  algorithm: u8,
+  digest_type: u8,
+  digest: &'a [u8],
+}
+
+impl fmt::Debug for Ds<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Ds")
+      .field("key_tag", &self.key_tag)
+      .field("algorithm", &self.algorithm)
+      .field("digest_type", &self.digest_type)
+      .field("digest_len", &self.digest.len())
+      .finish()
+  }
+}
+
+impl<'a> Ds<'a> {
+  /// Constructs a [`Ds`] value (also usable as builder input).
+  #[inline]
+  pub const fn new(key_tag: u16, algorithm: u8, digest_type: u8, digest: &'a [u8]) -> Self {
+    Self {
+      key_tag,
+      algorithm,
+      digest_type,
+      digest,
+    }
+  }
+
+  /// Parses a `DS` RDATA slice (`len >= 4`).
+  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+    let Some((&[k0, k1, algorithm, digest_type], digest)) = rdata.split_first_chunk::<4>() else {
+      return Err(ParseError::MalformedRdata(ResourceType::Ds));
+    };
+    Ok(Self {
+      key_tag: u16::from_be_bytes([k0, k1]),
+      algorithm,
+      digest_type,
+      digest,
+    })
+  }
+
+  /// Key tag of the referenced `DNSKEY` RR.
+  #[inline]
+  pub const fn key_tag(&self) -> u16 {
+    self.key_tag
+  }
+
+  /// DNSSEC signing algorithm number.
+  #[inline]
+  pub const fn algorithm(&self) -> u8 {
+    self.algorithm
+  }
+
+  /// Digest algorithm identifier (`1` = SHA-1, `2` = SHA-256, `4` = SHA-384).
+  #[inline]
+  pub const fn digest_type(&self) -> u8 {
+    self.digest_type
+  }
+
+  /// Raw digest octets.
+  #[inline]
+  pub const fn digest(&self) -> &'a [u8] {
+    self.digest
+  }
+}
+
+/// Zero-allocation builder input for a `DS` resource record.
+pub type DsWrite<'a> = Ds<'a>;
+
+/// `RRSIG` resource record view (DNSSEC signature, RFC 4034 §3.1).
+///
+/// Pure wire view only; performs no cryptographic verification.
+/// [`fmt::Debug`] is redacted and never prints `signer_name` or `signature`
+/// octets.
+#[derive(Copy, Clone)]
+pub struct Rrsig<'a> {
+  type_covered: ResourceType,
+  algorithm: u8,
+  labels: u8,
+  original_ttl: u32,
+  sig_expiration: u32,
+  sig_inception: u32,
+  key_tag: u16,
+  signer_name: NameRef<'a>,
+  signature: &'a [u8],
+}
+
+impl fmt::Debug for Rrsig<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Rrsig")
+      .field("type_covered", &self.type_covered)
+      .field("algorithm", &self.algorithm)
+      .field("labels", &self.labels)
+      .field("original_ttl", &self.original_ttl)
+      .field("sig_expiration", &self.sig_expiration)
+      .field("sig_inception", &self.sig_inception)
+      .field("key_tag", &self.key_tag)
+      .field("signer_name", &self.signer_name)
+      .field("signature_len", &self.signature.len())
+      .finish()
+  }
+}
+
+impl<'a> Rrsig<'a> {
+  /// Parses an `RRSIG` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message`, rejecting compressed `Signer's Name` per RFC 4034 §3.1.7.
+  pub(crate) fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
+    let Some(
+      &[
+        tc0,
+        tc1,
+        algorithm,
+        labels,
+        ttl0,
+        ttl1,
+        ttl2,
+        ttl3,
+        exp0,
+        exp1,
+        exp2,
+        exp3,
+        inc0,
+        inc1,
+        inc2,
+        inc3,
+        kt0,
+        kt1,
+      ],
+    ) = rdata.first_chunk::<18>()
+    else {
+      return Err(ParseError::MalformedRdata(ResourceType::Rrsig));
+    };
+
+    let name_start = rdata_start.saturating_add(18);
+    let (signer_name, name_len) = NameRef::try_parse_uncompressed(message, name_start)?;
+    let rem_after_hdr = rdata_len.saturating_sub(18);
+    if name_len > rem_after_hdr {
+      return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+        name_len,
+        name_start,
+        rem_after_hdr,
+      )));
+    }
+    let sig_start = name_start.saturating_add(name_len);
+    let signature = message.get(sig_start..rdata_end).unwrap_or(&[]);
+
+    Ok(Self {
+      type_covered: ResourceType::from_u16(u16::from_be_bytes([tc0, tc1])),
+      algorithm,
+      labels,
+      original_ttl: u32::from_be_bytes([ttl0, ttl1, ttl2, ttl3]),
+      sig_expiration: u32::from_be_bytes([exp0, exp1, exp2, exp3]),
+      sig_inception: u32::from_be_bytes([inc0, inc1, inc2, inc3]),
+      key_tag: u16::from_be_bytes([kt0, kt1]),
+      signer_name,
+      signature,
+    })
+  }
+
+  /// RRset type covered by this signature.
+  #[inline]
+  pub const fn type_covered(&self) -> ResourceType {
+    self.type_covered
+  }
+
+  /// DNSSEC signing algorithm number.
+  #[inline]
+  pub const fn algorithm(&self) -> u8 {
+    self.algorithm
+  }
+
+  /// Number of labels in the original `RRSIG` owner name.
+  #[inline]
+  pub const fn labels(&self) -> u8 {
+    self.labels
+  }
+
+  /// Original TTL of the covered RRset in seconds.
+  #[inline]
+  pub const fn original_ttl(&self) -> u32 {
+    self.original_ttl
+  }
+
+  /// Signature expiration timestamp (RFC 1982 serial seconds since Unix epoch).
+  #[inline]
+  pub const fn sig_expiration(&self) -> u32 {
+    self.sig_expiration
+  }
+
+  /// Signature inception timestamp (RFC 1982 serial seconds since Unix epoch).
+  #[inline]
+  pub const fn sig_inception(&self) -> u32 {
+    self.sig_inception
+  }
+
+  /// Key tag of the signing `DNSKEY`.
+  #[inline]
+  pub const fn key_tag(&self) -> u16 {
+    self.key_tag
+  }
+
+  /// Uncompressed signer domain name (`Signer's Name`).
+  #[inline]
+  pub const fn signer_name(&self) -> NameRef<'a> {
+    self.signer_name
+  }
+
+  /// Raw signature octets.
+  #[inline]
+  pub const fn signature(&self) -> &'a [u8] {
+    self.signature
+  }
+}
+
+/// Zero-allocation builder input for an `RRSIG` resource record.
+#[derive(Copy, Clone)]
+pub struct RrsigWrite<'a> {
+  type_covered: ResourceType,
+  algorithm: u8,
+  labels: u8,
+  original_ttl: u32,
+  sig_expiration: u32,
+  sig_inception: u32,
+  key_tag: u16,
+  signer_name: NameInput<'a>,
+  signature: &'a [u8],
+}
+
+impl fmt::Debug for RrsigWrite<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("RrsigWrite")
+      .field("type_covered", &self.type_covered)
+      .field("algorithm", &self.algorithm)
+      .field("key_tag", &self.key_tag)
+      .field("signer_name", &self.signer_name)
+      .field("signature_len", &self.signature.len())
+      .finish()
+  }
+}
+
+impl<'a> RrsigWrite<'a> {
+  /// Constructs an [`RrsigWrite`] descriptor.
+  #[inline]
+  // Mirrors all 9 RFC 4034 §3.1 RRSIG wire fields verbatim.
+  #[allow(clippy::too_many_arguments)]
+  pub const fn new(
+    type_covered: ResourceType,
+    algorithm: u8,
+    labels: u8,
+    original_ttl: u32,
+    sig_expiration: u32,
+    sig_inception: u32,
+    key_tag: u16,
+    signer_name: NameInput<'a>,
+    signature: &'a [u8],
+  ) -> Self {
+    Self {
+      type_covered,
+      algorithm,
+      labels,
+      original_ttl,
+      sig_expiration,
+      sig_inception,
+      key_tag,
+      signer_name,
+      signature,
+    }
+  }
+}
+
+/// Encodes an [`RrsigWrite`] into `builder` with uncompressed `signer_name`
+/// per RFC 4034 §3.1.7.
+pub(crate) fn encode_rrsig_write<const COMP_N: usize>(
+  builder: &mut MessageBuilder<'_, COMP_N>,
+  rrsig: &RrsigWrite<'_>,
+) -> Result<(), EncodeError> {
+  let [tc0, tc1] = rrsig.type_covered.to_u16().to_be_bytes();
+  let [t0, t1, t2, t3] = rrsig.original_ttl.to_be_bytes();
+  let [e0, e1, e2, e3] = rrsig.sig_expiration.to_be_bytes();
+  let [i0, i1, i2, i3] = rrsig.sig_inception.to_be_bytes();
+  let [k0, k1] = rrsig.key_tag.to_be_bytes();
+  builder.write_slice(&[
+    tc0,
+    tc1,
+    rrsig.algorithm,
+    rrsig.labels,
+    t0,
+    t1,
+    t2,
+    t3,
+    e0,
+    e1,
+    e2,
+    e3,
+    i0,
+    i1,
+    i2,
+    i3,
+    k0,
+    k1,
+  ])?;
+  builder.write_name(&rrsig.signer_name, false)?;
+  builder.write_slice(rrsig.signature)
+}
+
+/// `DNSKEY` resource record view (DNSSEC Public Key, RFC 4034 §2.1).
+///
+/// Pure wire view plus non-cryptographic RFC 4034 Appendix B key-tag
+/// calculation. [`fmt::Debug`] is redacted and never prints `public_key` bytes.
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Dnskey<'a> {
+  flags: u16,
+  protocol: u8,
+  algorithm: u8,
+  public_key: &'a [u8],
+}
+
+impl fmt::Debug for Dnskey<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Dnskey")
+      .field("flags", &self.flags)
+      .field("protocol", &self.protocol)
+      .field("algorithm", &self.algorithm)
+      .field("public_key_len", &self.public_key.len())
+      .finish()
+  }
+}
+
+impl<'a> Dnskey<'a> {
+  /// Constructs a [`Dnskey`] value (also usable as builder input).
+  #[inline]
+  pub const fn new(flags: u16, protocol: u8, algorithm: u8, public_key: &'a [u8]) -> Self {
+    Self {
+      flags,
+      protocol,
+      algorithm,
+      public_key,
+    }
+  }
+
+  /// Parses a `DNSKEY` RDATA slice (`len >= 4`).
+  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+    let Some((&[f0, f1, protocol, algorithm], public_key)) = rdata.split_first_chunk::<4>() else {
+      return Err(ParseError::MalformedRdata(ResourceType::Dnskey));
+    };
+    Ok(Self {
+      flags: u16::from_be_bytes([f0, f1]),
+      protocol,
+      algorithm,
+      public_key,
+    })
+  }
+
+  /// 16-bit `DNSKEY` flags field.
+  #[inline]
+  pub const fn flags(&self) -> u16 {
+    self.flags
+  }
+
+  /// Protocol octet (RFC 4034 §2.1.2 specifies `3`).
+  #[inline]
+  pub const fn protocol(&self) -> u8 {
+    self.protocol
+  }
+
+  /// Public key algorithm number.
+  #[inline]
+  pub const fn algorithm(&self) -> u8 {
+    self.algorithm
+  }
+
+  /// Raw public key material octets.
+  #[inline]
+  pub const fn public_key(&self) -> &'a [u8] {
+    self.public_key
+  }
+
+  /// Returns `true` when the Zone Key flag (bit 7, `0x0100`) is set.
+  #[inline]
+  pub const fn is_zone_key(&self) -> bool {
+    (self.flags & 0x0100) != 0
+  }
+
+  /// Returns `true` when the Secure Entry Point (SEP) flag (bit 15, `0x0001`)
+  /// is set.
+  #[inline]
+  pub const fn is_sep(&self) -> bool {
+    (self.flags & 0x0001) != 0
+  }
+
+  /// Returns `true` when the Revoke flag (bit 8, `0x0080`, RFC 5011) is set.
+  #[inline]
+  pub const fn is_revoke(&self) -> bool {
+    (self.flags & 0x0080) != 0
+  }
+
+  /// Computes the pure non-cryptographic 16-bit RFC 4034 Appendix B key tag
+  /// (including the Algorithm 1 RSA/MD5 Appendix B.1 / Errata 193 rule).
+  ///
+  /// Returns `None` only for Algorithm 1 when `public_key` has fewer than 3
+  /// octets.
+  pub fn key_tag(&self) -> Option<u16> {
+    if self.algorithm == 1 {
+      let len = self.public_key.len();
+      if len < 3 {
+        return None;
+      }
+      let hi = self.public_key.get(len.wrapping_sub(3)).copied()?;
+      let lo = self.public_key.get(len.wrapping_sub(2)).copied()?;
+      return Some(u16::from_be_bytes([hi, lo]));
+    }
+
+    let [f0, f1] = self.flags.to_be_bytes();
+    let header = [f0, f1, self.protocol, self.algorithm];
+    let mut ac = 0u32;
+    let mut idx = 0usize;
+    for &b in header.iter().chain(self.public_key.iter()) {
+      if (idx & 1) == 0 {
+        ac = ac.wrapping_add(u32::from(b) << 8);
+      } else {
+        ac = ac.wrapping_add(u32::from(b));
+      }
+      idx = idx.wrapping_add(1);
+    }
+    ac = ac.wrapping_add((ac >> 16) & 0xFFFF);
+    u16::try_from(ac & 0xFFFF).ok()
+  }
+}
+
+/// Zero-allocation builder input for a `DNSKEY` resource record.
+pub type DnskeyWrite<'a> = Dnskey<'a>;
+
+/// `NSEC3` resource record view (Hashed Next Secure, RFC 5155 §3.2).
+///
+/// [`fmt::Debug`] is redacted and never prints `salt` or `next_hashed_owner`
+/// octets.
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Nsec3<'a> {
+  hash_algorithm: u8,
+  flags: u8,
+  iterations: u16,
+  salt: &'a [u8],
+  next_hashed_owner: &'a [u8],
+  type_bitmap: TypeBitmap<'a>,
+}
+
+impl fmt::Debug for Nsec3<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Nsec3")
+      .field("hash_algorithm", &self.hash_algorithm)
+      .field("flags", &self.flags)
+      .field("iterations", &self.iterations)
+      .field("salt_len", &self.salt.len())
+      .field("next_hashed_owner_len", &self.next_hashed_owner.len())
+      .field("type_bitmap", &self.type_bitmap)
+      .finish()
+  }
+}
+
+impl<'a> Nsec3<'a> {
+  /// Parses and validates an `NSEC3` RDATA slice per RFC 5155 §3.2 (permitting
+  /// an empty type bitmap for empty non-terminals per §7.1).
+  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+    let Some((&[hash_algorithm, flags, i0, i1], rest)) = rdata.split_first_chunk::<4>() else {
+      return Err(ParseError::MalformedRdata(ResourceType::Nsec3));
+    };
+    let (salt, rest) = parse_character_string(rest)?;
+    let (next_hashed_owner, bm_raw) = parse_character_string(rest)?;
+    if next_hashed_owner.is_empty() {
+      return Err(ParseError::MalformedRdata(ResourceType::Nsec3));
+    }
+    let type_bitmap = TypeBitmap::try_parse(bm_raw)?;
+    Ok(Self {
+      hash_algorithm,
+      flags,
+      iterations: u16::from_be_bytes([i0, i1]),
+      salt,
+      next_hashed_owner,
+      type_bitmap,
+    })
+  }
+
+  /// Hash algorithm identifier (`1` = SHA-1).
+  #[inline]
+  pub const fn hash_algorithm(&self) -> u8 {
+    self.hash_algorithm
+  }
+
+  /// Raw `NSEC3` flags octet.
+  #[inline]
+  pub const fn flags(&self) -> u8 {
+    self.flags
+  }
+
+  /// Returns `true` when the Opt-Out flag (bit 0) is set.
+  #[inline]
+  pub const fn is_opt_out(&self) -> bool {
+    (self.flags & 0x01) != 0
+  }
+
+  /// Number of additional hash iterations.
+  #[inline]
+  pub const fn iterations(&self) -> u16 {
+    self.iterations
+  }
+
+  /// Raw salt octets (`0..=255` bytes).
+  #[inline]
+  pub const fn salt(&self) -> &'a [u8] {
+    self.salt
+  }
+
+  /// Raw next hashed owner name octets (`1..=255` bytes).
+  #[inline]
+  pub const fn next_hashed_owner(&self) -> &'a [u8] {
+    self.next_hashed_owner
+  }
+
+  /// Validated multi-window type bit map.
+  #[inline]
+  pub const fn type_bitmap(&self) -> TypeBitmap<'a> {
+    self.type_bitmap
+  }
+}
+
+/// Zero-allocation builder input for an `NSEC3` resource record.
+#[derive(Copy, Clone)]
+pub struct Nsec3Write<'a> {
+  hash_algorithm: u8,
+  flags: u8,
+  iterations: u16,
+  salt: &'a [u8],
+  next_hashed_owner: &'a [u8],
+  types: &'a [ResourceType],
+}
+
+impl fmt::Debug for Nsec3Write<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Nsec3Write")
+      .field("hash_algorithm", &self.hash_algorithm)
+      .field("flags", &self.flags)
+      .field("iterations", &self.iterations)
+      .field("salt_len", &self.salt.len())
+      .field("next_hashed_owner_len", &self.next_hashed_owner.len())
+      .field("types_count", &self.types.len())
+      .finish()
+  }
+}
+
+impl<'a> Nsec3Write<'a> {
+  /// Constructs an [`Nsec3Write`] descriptor.
+  #[inline]
+  pub const fn new(
+    hash_algorithm: u8,
+    flags: u8,
+    iterations: u16,
+    salt: &'a [u8],
+    next_hashed_owner: &'a [u8],
+    types: &'a [ResourceType],
+  ) -> Self {
+    Self {
+      hash_algorithm,
+      flags,
+      iterations,
+      salt,
+      next_hashed_owner,
+      types,
+    }
+  }
+}
+
+/// Validates and encodes an [`Nsec3Write`] into `builder`.
+pub(crate) fn encode_nsec3_write<const COMP_N: usize>(
+  builder: &mut MessageBuilder<'_, COMP_N>,
+  nsec3: &Nsec3Write<'_>,
+) -> Result<(), EncodeError> {
+  let Ok(salt_len) = u8::try_from(nsec3.salt.len()) else {
+    return Err(EncodeError::InvalidRdata(ResourceType::Nsec3));
+  };
+  let Ok(hash_len) = u8::try_from(nsec3.next_hashed_owner.len()) else {
+    return Err(EncodeError::InvalidRdata(ResourceType::Nsec3));
+  };
+  if hash_len == 0 {
+    return Err(EncodeError::InvalidRdata(ResourceType::Nsec3));
+  }
+  let [i0, i1] = nsec3.iterations.to_be_bytes();
+  builder.write_slice(&[nsec3.hash_algorithm, nsec3.flags, i0, i1, salt_len])?;
+  builder.write_slice(nsec3.salt)?;
+  builder.write_u8(hash_len)?;
+  builder.write_slice(nsec3.next_hashed_owner)?;
+  encode_type_bitmap(nsec3.types, |chunk| builder.write_slice(chunk))
+}
+
+/// `NSEC3PARAM` resource record view (RFC 5155 §4.2).
+///
+/// [`fmt::Debug`] is redacted and never prints `salt` octets.
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Nsec3Param<'a> {
+  hash_algorithm: u8,
+  flags: u8,
+  iterations: u16,
+  salt: &'a [u8],
+}
+
+impl fmt::Debug for Nsec3Param<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Nsec3Param")
+      .field("hash_algorithm", &self.hash_algorithm)
+      .field("flags", &self.flags)
+      .field("iterations", &self.iterations)
+      .field("salt_len", &self.salt.len())
+      .finish()
+  }
+}
+
+impl<'a> Nsec3Param<'a> {
+  /// Constructs an [`Nsec3Param`] value (also usable as builder input).
+  #[inline]
+  pub const fn new(hash_algorithm: u8, flags: u8, iterations: u16, salt: &'a [u8]) -> Self {
+    Self {
+      hash_algorithm,
+      flags,
+      iterations,
+      salt,
+    }
+  }
+
+  /// Parses an exact-length `NSEC3PARAM` RDATA slice.
+  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+    let Some((&[hash_algorithm, flags, i0, i1], rest)) = rdata.split_first_chunk::<4>() else {
+      return Err(ParseError::MalformedRdata(ResourceType::Nsec3Param));
+    };
+    let (salt, trailing) = parse_character_string(rest)?;
+    if !trailing.is_empty() {
+      return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+        rdata.len().saturating_sub(trailing.len()),
+        rdata.len(),
+      )));
+    }
+    Ok(Self {
+      hash_algorithm,
+      flags,
+      iterations: u16::from_be_bytes([i0, i1]),
+      salt,
+    })
+  }
+
+  /// Hash algorithm identifier.
+  #[inline]
+  pub const fn hash_algorithm(&self) -> u8 {
+    self.hash_algorithm
+  }
+
+  /// Flags octet (RFC 5155 §4.1.2 specifies `0`).
+  #[inline]
+  pub const fn flags(&self) -> u8 {
+    self.flags
+  }
+
+  /// Additional hash iterations.
+  #[inline]
+  pub const fn iterations(&self) -> u16 {
+    self.iterations
+  }
+
+  /// Raw salt octets (`0..=255` bytes).
+  #[inline]
+  pub const fn salt(&self) -> &'a [u8] {
+    self.salt
+  }
+}
+
+/// Zero-allocation builder input for an `NSEC3PARAM` resource record.
+pub type Nsec3ParamWrite<'a> = Nsec3Param<'a>;
+
+/// `TSIG` resource record view (Secret Key Transaction Authentication,
+/// RFC 8945 §4.2).
+///
+/// Pure wire view only; performs no HMAC computation. [`fmt::Debug`] is
+/// redacted and never prints `algorithm_name`, `mac`, or `other_data` bytes.
+#[derive(Copy, Clone)]
+pub struct Tsig<'a> {
+  algorithm_name: NameRef<'a>,
+  time_signed: u64,
+  fudge: u16,
+  mac: &'a [u8],
+  original_id: u16,
+  error: ResponseCode,
+  other_data: &'a [u8],
+}
+
+impl fmt::Debug for Tsig<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Tsig")
+      .field("algorithm_name", &self.algorithm_name)
+      .field("time_signed", &self.time_signed)
+      .field("fudge", &self.fudge)
+      .field("mac_len", &self.mac.len())
+      .field("original_id", &self.original_id)
+      .field("error", &self.error)
+      .field("other_data_len", &self.other_data.len())
+      .finish()
+  }
+}
+
+impl<'a> Tsig<'a> {
+  /// Parses a `TSIG` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message`, rejecting compressed `Algorithm Name` per RFC 8945 §4.2.
+  pub(crate) fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let (algorithm_name, name_len) = NameRef::try_parse_uncompressed(message, rdata_start)?;
+    if name_len > rdata_len {
+      return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+        name_len,
+        rdata_start,
+        rdata_len,
+      )));
+    }
+    let after_name = rdata_start.saturating_add(name_len);
+    let rest = message.get(after_name..rdata_end).unwrap_or(&[]);
+
+    // 6-byte time_signed + 2-byte fudge + 2-byte mac_size = 10 bytes.
+    let Some((&[t0, t1, t2, t3, t4, t5, f0, f1, m0, m1], after_mac_hdr)) =
+      rest.split_first_chunk::<10>()
+    else {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    };
+    let time_signed = u64::from_be_bytes([0, 0, t0, t1, t2, t3, t4, t5]);
+    let fudge = u16::from_be_bytes([f0, f1]);
+    let mac_size = usize::from(u16::from_be_bytes([m0, m1]));
+    let Some((mac, after_mac)) = after_mac_hdr.split_at_checked(mac_size) else {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    };
+
+    // 2-byte original_id + 2-byte error + 2-byte other_len = 6 bytes.
+    let Some((&[id0, id1, e0, e1, ol0, ol1], after_other_hdr)) = after_mac.split_first_chunk::<6>()
+    else {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    };
+    let original_id = u16::from_be_bytes([id0, id1]);
+    let error = ResponseCode::from_u16(u16::from_be_bytes([e0, e1]));
+    let other_len = usize::from(u16::from_be_bytes([ol0, ol1]));
+    let Some((other_data, trailing)) = after_other_hdr.split_at_checked(other_len) else {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    };
+    if !trailing.is_empty() {
+      return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+        rdata_len.saturating_sub(trailing.len()),
+        rdata_len,
+      )));
+    }
+
+    Ok(Self {
+      algorithm_name,
+      time_signed,
+      fudge,
+      mac,
+      original_id,
+      error,
+      other_data,
+    })
+  }
+
+  /// Uncompressed MAC algorithm domain name (for example `hmac-sha256.`).
+  #[inline]
+  pub const fn algorithm_name(&self) -> NameRef<'a> {
+    self.algorithm_name
+  }
+
+  /// 48-bit unsigned Unix timestamp in seconds (`0..=0xFFFF_FFFF_FFFF`).
+  #[inline]
+  pub const fn time_signed(&self) -> u64 {
+    self.time_signed
+  }
+
+  /// Permitted clock skew in seconds (`Fudge`).
+  #[inline]
+  pub const fn fudge(&self) -> u16 {
+    self.fudge
+  }
+
+  /// Raw MAC digest octets.
+  #[inline]
+  pub const fn mac(&self) -> &'a [u8] {
+    self.mac
+  }
+
+  /// Original DNS message ID prior to forwarding.
+  #[inline]
+  pub const fn original_id(&self) -> u16 {
+    self.original_id
+  }
+
+  /// 16-bit TSIG error code (`ResponseCode::BAD_SIG`, `BadKey`, `BadTime`,
+  /// `BadTrunc`, etc.).
+  #[inline]
+  pub const fn error(&self) -> ResponseCode {
+    self.error
+  }
+
+  /// Raw `Other Data` octets (typically 6-byte server time on `BADTIME`).
+  #[inline]
+  pub const fn other_data(&self) -> &'a [u8] {
+    self.other_data
+  }
+}
+
+/// Zero-allocation builder input for a `TSIG` resource record.
+#[derive(Copy, Clone)]
+pub struct TsigWrite<'a> {
+  algorithm_name: NameInput<'a>,
+  time_signed: u64,
+  fudge: u16,
+  mac: &'a [u8],
+  original_id: u16,
+  error: ResponseCode,
+  other_data: &'a [u8],
+}
+
+impl fmt::Debug for TsigWrite<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TsigWrite")
+      .field("algorithm_name", &self.algorithm_name)
+      .field("time_signed", &self.time_signed)
+      .field("fudge", &self.fudge)
+      .field("mac_len", &self.mac.len())
+      .field("original_id", &self.original_id)
+      .field("error", &self.error)
+      .field("other_data_len", &self.other_data.len())
+      .finish()
+  }
+}
+
+impl<'a> TsigWrite<'a> {
+  /// Constructs a [`TsigWrite`] descriptor (`time_signed` must fit in 48 bits).
+  #[inline]
+  pub const fn new(
+    algorithm_name: NameInput<'a>,
+    time_signed: u64,
+    fudge: u16,
+    mac: &'a [u8],
+    original_id: u16,
+    error: ResponseCode,
+    other_data: &'a [u8],
+  ) -> Self {
+    Self {
+      algorithm_name,
+      time_signed,
+      fudge,
+      mac,
+      original_id,
+      error,
+      other_data,
+    }
+  }
+}
+
+/// Validates and encodes a [`TsigWrite`] into `builder` with uncompressed
+/// `algorithm_name` per RFC 8945 §4.2.
+pub(crate) fn encode_tsig_write<const COMP_N: usize>(
+  builder: &mut MessageBuilder<'_, COMP_N>,
+  tsig: &TsigWrite<'_>,
+) -> Result<(), EncodeError> {
+  if tsig.time_signed > 0x0000_FFFF_FFFF_FFFF {
+    return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+  }
+  let Ok(mac_len) = u16::try_from(tsig.mac.len()) else {
+    return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+  };
+  let Ok(other_len) = u16::try_from(tsig.other_data.len()) else {
+    return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+  };
+  builder.write_name(&tsig.algorithm_name, false)?;
+  let [_, _, t0, t1, t2, t3, t4, t5] = tsig.time_signed.to_be_bytes();
+  let [f0, f1] = tsig.fudge.to_be_bytes();
+  let [m0, m1] = mac_len.to_be_bytes();
+  builder.write_slice(&[t0, t1, t2, t3, t4, t5, f0, f1, m0, m1])?;
+  builder.write_slice(tsig.mac)?;
+  let [id0, id1] = tsig.original_id.to_be_bytes();
+  let [e0, e1] = tsig.error.to_u16().to_be_bytes();
+  let [ol0, ol1] = other_len.to_be_bytes();
+  builder.write_slice(&[id0, id1, e0, e1, ol0, ol1])?;
+  builder.write_slice(tsig.other_data)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{
+    DnsClass, Header, MessageBuilder, MessageView, Rdata, RdataWrite, RecordSection, debug_probe,
+  };
+
+  // Appendix B §B.7 V-D1: DNSKEY Key Tag (RFC 4034 App. B).
+  #[test]
+  fn vector_d1_dnskey_key_tag_and_alg1_edge_case() {
+    let v_d1 = [0x01, 0x01, 0x03, 0x0d, 0x01, 0x02, 0x03, 0x04];
+    let key = Dnskey::try_parse(&v_d1).unwrap();
+    assert_eq!(key.flags(), 257);
+    assert!(key.is_zone_key());
+    assert!(key.is_sep());
+    assert!(!key.is_revoke());
+    assert_eq!(key.protocol(), 3);
+    assert_eq!(key.algorithm(), 13);
+    assert_eq!(key.key_tag(), Some(2068));
+
+    // Algorithm 1 (RSA/MD5, RFC 4034 App. B.1 / Errata 193): uses [len-3..len-1], None if < 3 B.
+    let alg1_ok = Dnskey::new(256, 3, 1, &[0x11, 0xAB, 0xCD, 0xEF]);
+    assert_eq!(alg1_ok.key_tag(), Some(0xABCD));
+    let alg1_short = Dnskey::new(256, 3, 1, &[0x11, 0x22]);
+    assert_eq!(alg1_short.key_tag(), None);
+
+    debug_probe::assert_withholds_all(
+      &Dnskey::new(257, 3, 13, b"secret-pubkey"),
+      b"secret-pubkey",
+      &["secret-pubkey"],
+    );
+  }
+
+  // Appendix B §B.7 V-D2: NSEC3 empty non-terminal (empty type bitmap).
+  #[test]
+  fn vector_d2_nsec3_ent_and_non_empty_hash_guard() {
+    let mut v_d2 = [0u8; 26];
+    v_d2[0] = 1; // SHA-1
+    v_d2[1] = 0; // flags
+    v_d2[2..4].copy_from_slice(&0u16.to_be_bytes());
+    v_d2[4] = 0; // salt_len = 0
+    v_d2[5] = 20; // hash_len = 20
+    v_d2[6..26].fill(0xaa);
+
+    let n3 = Nsec3::try_parse(&v_d2).unwrap();
+    assert_eq!(n3.hash_algorithm(), 1);
+    assert!(!n3.is_opt_out());
+    assert_eq!(n3.iterations(), 0);
+    assert!(n3.salt().is_empty());
+    assert_eq!(n3.next_hashed_owner(), &[0xaa; 20]);
+    assert!(n3.type_bitmap().is_empty());
+
+    // Empty next_hashed_owner rejected.
+    let empty_hash = [1, 0, 0, 0, 0, 0];
+    assert_eq!(
+      Nsec3::try_parse(&empty_hash),
+      Err(ParseError::MalformedRdata(ResourceType::Nsec3))
+    );
+
+    // Round-trip encode matches V-D2 byte-for-byte.
+    let mut msg = [0u8; 128];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(7)).unwrap();
+    b.push_record(
+      RecordSection::Authority,
+      "hash.example.",
+      ResourceType::Nsec3,
+      DnsClass::In,
+      300,
+      &RdataWrite::Nsec3(Nsec3Write::new(1, 0, 0, &[], &[0xaa; 20], &[])),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    assert_eq!(view.authority().next().unwrap().rdata(), &v_d2);
+  }
+
+  // Appendix B §B.7 V-D3: TSIG pure wire parse & encode.
+  #[test]
+  fn vector_d3_tsig_parse_encode_and_48bit_overflow() {
+    let v_d3: [u8; 33] = [
+      0x0b, 0x68, 0x6d, 0x61, 0x63, 0x2d, 0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x00, 0x00, 0x00,
+      0x67, 0x63, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x00,
+      0x10, 0x00, 0x00,
+    ];
+    let tsig = Tsig::try_parse(&v_d3, 0, v_d3.len()).unwrap();
+    assert_eq!(tsig.time_signed(), 0x0000_6763_0000);
+    assert_eq!(tsig.fudge(), 300);
+    assert_eq!(tsig.mac(), &[0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(tsig.original_id(), 0x1234);
+    assert_eq!(tsig.error(), ResponseCode::BAD_SIG);
+    assert!(tsig.other_data().is_empty());
+    debug_probe::assert_withholds_all(&tsig, &v_d3, &["hmac-sha256"]);
+
+    // Compressed TSIG algorithm_name rejected.
+    assert_eq!(
+      Tsig::try_parse(&[0xC0, 0x00], 0, 2).unwrap_err(),
+      ParseError::UnexpectedCompression(0)
+    );
+
+    // Round-trip encode reproduces V-D3 byte-for-byte.
+    let mut msg = [0u8; 128];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(0x1234)).unwrap();
+    b.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(TsigWrite::new(
+        "hmac-sha256.".into(),
+        0x0000_6763_0000,
+        300,
+        &[0xde, 0xad, 0xbe, 0xef],
+        0x1234,
+        ResponseCode::BAD_SIG,
+        &[],
+      )),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    assert_eq!(view.additional().next().unwrap().rdata(), &v_d3);
+
+    // 48-bit time_signed overflow rejected by builder.
+    let mut msg2 = [0u8; 128];
+    let mut b2 = MessageBuilder::<8>::try_new(&mut msg2, Header::query(1)).unwrap();
+    assert_eq!(
+      b2.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(TsigWrite::new(
+          "hmac-sha256.".into(),
+          0x0001_0000_0000_0000,
+          300,
+          &[],
+          1,
+          ResponseCode::NoError,
+          &[],
+        )),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+    );
+  }
+
+  #[test]
+  fn rrsig_ds_nsec3param_roundtrip_and_uncompressed_signer() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<16>::try_new(&mut msg, Header::query(9)).unwrap();
+    b.push_question("example.com.", ResourceType::Dnskey, DnsClass::In)
+      .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::Ds,
+      DnsClass::In,
+      300,
+      &RdataWrite::Ds(DsWrite::new(2068, 13, 2, b"digest-secret")),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::Rrsig,
+      DnsClass::In,
+      300,
+      &RdataWrite::Rrsig(RrsigWrite::new(
+        ResourceType::Dnskey,
+        13,
+        2,
+        300,
+        2_000_000_000,
+        1_900_000_000,
+        2068,
+        "example.com.".into(),
+        b"sig-secret",
+      )),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::Nsec3Param,
+      DnsClass::In,
+      300,
+      &RdataWrite::Nsec3Param(Nsec3ParamWrite::new(1, 0, 0, b"z9q8")),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let Rdata::Ds(ds) = ans.next().unwrap().rdata_view().unwrap() else {
+      panic!("expected DS");
+    };
+    assert_eq!(ds.key_tag(), 2068);
+    assert_eq!(ds.digest(), b"digest-secret");
+    debug_probe::assert_withholds_all(&ds, b"digest-secret", &["digest-secret"]);
+
+    let Rdata::Rrsig(rrsig) = ans.next().unwrap().rdata_view().unwrap() else {
+      panic!("expected RRSIG");
+    };
+    assert_eq!(rrsig.type_covered(), ResourceType::Dnskey);
+    assert!(rrsig.signer_name().as_uncompressed_wire().is_some());
+    assert_eq!(rrsig.signature(), b"sig-secret");
+    debug_probe::assert_withholds_all(&rrsig, b"sig-secret", &["sig-secret"]);
+
+    let Rdata::Nsec3Param(p) = ans.next().unwrap().rdata_view().unwrap() else {
+      panic!("expected NSEC3PARAM");
+    };
+    assert_eq!(p.salt(), b"z9q8");
+    debug_probe::assert_withholds_all(&p, b"z9q8", &["z9q8"]);
+
+    // Compressed RRSIG signer_name rejected.
+    let mut bad_rrsig = [0u8; 20];
+    bad_rrsig[18] = 0xC0;
+    bad_rrsig[19] = 0x00;
+    assert_eq!(
+      Rrsig::try_parse(&bad_rrsig, 0, 20).unwrap_err(),
+      ParseError::UnexpectedCompression(18)
+    );
+  }
+}
