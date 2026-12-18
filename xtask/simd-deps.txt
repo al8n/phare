@@ -1,0 +1,3 @@
+# The dependencies whose own `unsafe` puts a crate in the sanitizer gate set,
+# one package name per line. This workspace has zero required dependencies, so
+# this list is empty.
