@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/al8n/phare"
 
 [workspace.dependencies]
+cower = { version = "0.1", default-features = false }
 no-panic = "0.1"
 proptest = "1"
 
