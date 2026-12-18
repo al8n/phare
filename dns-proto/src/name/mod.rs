@@ -1016,6 +1016,9 @@ mod tests {
   #[cfg(feature = "cower")]
   #[test]
   fn cower_bare_try_presentation_borrows_root_and_writes_inline() {
+    use super::PresentationError;
+    use core::fmt;
+
     struct InlinePolicy<const N: usize>;
     struct FixedStr<const N: usize> {
       buf: [u8; N],

@@ -82,7 +82,9 @@ fn run_d1(packets: &[Vec<u8>]) -> usize {
         match item.expect("valid edns option") {
           EdnsOption::Ecs(e) => acc = acc.wrapping_add(usize::from(e.source_prefix_len())),
           EdnsOption::Cookie(c) => acc = acc.wrapping_add(usize::from(c.client()[0])),
-          EdnsOption::Keepalive(k) => acc = acc.wrapping_add(usize::from(k.timeout().unwrap_or(0))),
+          EdnsOption::Keepalive(k) => {
+            acc = acc.wrapping_add(usize::from(k.timeout_100ms().unwrap_or(0)));
+          }
           EdnsOption::Padding(p) => acc = acc.wrapping_add(p.len()),
           other => acc = acc.wrapping_add(usize::from(other.code())),
         }
@@ -529,14 +531,13 @@ fn cmp_swap<'a>(a: &mut NameRef<'a>, b: &mut NameRef<'a>) -> usize {
 fn run_d7(refs: &[NameRef<'_>]) -> usize {
   let mut acc = 0usize;
   for chunk in refs.chunks_exact(4) {
-    let mut g = [chunk[0], chunk[1], chunk[2], chunk[3]];
-    let (left, right) = g.split_at_mut(2);
-    acc = acc.wrapping_add(cmp_swap(&mut left[0], &mut left[1]));
-    acc = acc.wrapping_add(cmp_swap(&mut right[0], &mut right[1]));
-    acc = acc.wrapping_add(cmp_swap(&mut left[0], &mut right[0]));
-    acc = acc.wrapping_add(cmp_swap(&mut left[1], &mut right[1]));
-    acc = acc.wrapping_add(cmp_swap(&mut left[1], &mut right[0]));
-    acc = acc.wrapping_add(usize::from(g[0].start()));
+    let (mut a, mut b, mut c, mut d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+    acc = acc.wrapping_add(cmp_swap(&mut a, &mut b));
+    acc = acc.wrapping_add(cmp_swap(&mut c, &mut d));
+    acc = acc.wrapping_add(cmp_swap(&mut a, &mut c));
+    acc = acc.wrapping_add(cmp_swap(&mut b, &mut d));
+    acc = acc.wrapping_add(cmp_swap(&mut b, &mut c));
+    acc = acc.wrapping_add(usize::from(a.start()));
   }
   acc
 }
