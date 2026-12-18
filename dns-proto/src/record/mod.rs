@@ -1518,14 +1518,14 @@ mod tests {
       .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL)
       .unwrap();
     assert!(a_cow.is_borrowed());
-    assert_eq!(&*a_cow, &[192, 0, 2, 1]);
+    assert_eq!(a_cow.as_ref(), &[192, 0, 2, 1][..]);
 
     let txt_rr = ans.next().unwrap();
     let txt_norm = txt_rr
       .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::MDNS_FOLDED)
       .unwrap();
     assert!(txt_norm.is_borrowed());
-    assert_eq!(&*txt_norm, &[0x00]);
+    assert_eq!(txt_norm.as_ref(), &[0x00][..]);
 
     // Uncompressed lowercase SRV -> borrowed zero-alloc!
     let srv_rr = ans.next().unwrap();
@@ -1544,6 +1544,6 @@ mod tests {
     mx_rr
       .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut vec)
       .unwrap();
-    assert_eq!(&*mx_cow, vec.as_slice());
+    assert_eq!(mx_cow.as_ref(), vec.as_slice());
   }
 }

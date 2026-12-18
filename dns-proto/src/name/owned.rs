@@ -390,13 +390,13 @@ mod tests {
       .try_presentation_to_cower::<cower::DefaultPolicy>()
       .unwrap();
     assert!(root_cow.is_borrowed());
-    assert_eq!(&*root_cow, ".");
+    assert_eq!(root_cow.as_ref(), ".");
 
     let ex = Name::parse("Example.COM.").unwrap();
     let ex_cow = ex
       .try_presentation_to_cower::<cower::DefaultPolicy>()
       .unwrap();
     assert!(ex_cow.is_owned());
-    assert_eq!(&*ex_cow, "Example.COM.");
+    assert_eq!(ex_cow.as_ref(), "Example.COM.");
   }
 }

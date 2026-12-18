@@ -1060,12 +1060,12 @@ mod tests {
     let (root, _) = NameRef::try_parse(b"\x00", 0).unwrap();
     let root_cow = root.try_presentation_to_cower::<InlinePolicy<4>>().unwrap();
     assert!(root_cow.is_borrowed());
-    assert_eq!(&*root_cow, ".");
+    assert_eq!(root_cow.as_ref(), ".");
 
     let (ex, _) = NameRef::try_parse(b"\x07Example\x03COM\x00", 0).unwrap();
     let ex_cow = ex.try_presentation_to_cower::<InlinePolicy<32>>().unwrap();
     assert!(ex_cow.is_owned());
-    assert_eq!(&*ex_cow, "Example.COM.");
+    assert_eq!(ex_cow.as_ref(), "Example.COM.");
 
     // Too-small fixed inline storage reports PresentationError::Fmt cleanly.
     assert!(matches!(
@@ -1085,7 +1085,7 @@ mod tests {
       .presentation_to_cower::<cower::DefaultPolicy>()
       .unwrap();
     assert!(root_p.is_borrowed());
-    assert_eq!(&*root_p, ".");
+    assert_eq!(root_p.as_ref(), ".");
 
     let plain = b"\x07example\x03com\x00";
     let (lower, _) = NameRef::try_parse(plain, 0).unwrap();
@@ -1093,12 +1093,12 @@ mod tests {
       .to_wire_cower::<cower::DefaultPolicy>(NameCase::Preserve)
       .unwrap();
     assert!(w_preserve.is_borrowed());
-    assert_eq!(&*w_preserve, plain);
+    assert_eq!(w_preserve.as_ref(), plain.as_slice());
     let w_lower = lower
       .to_wire_cower::<cower::DefaultPolicy>(NameCase::Lowercase)
       .unwrap();
     assert!(w_lower.is_borrowed());
-    assert_eq!(&*w_lower, plain);
+    assert_eq!(w_lower.as_ref(), plain.as_slice());
 
     let mixed = b"\x07Example\x03COM\x00";
     let (mref, _) = NameRef::try_parse(mixed, 0).unwrap();
@@ -1110,12 +1110,12 @@ mod tests {
       .to_wire_cower::<cower::DefaultPolicy>(NameCase::Lowercase)
       .unwrap();
     assert!(m_lower.is_owned());
-    assert_eq!(&*m_lower, plain);
+    assert_eq!(m_lower.as_ref(), plain.as_slice());
     let m_pres = mref
       .presentation_to_cower::<cower::DefaultPolicy>()
       .unwrap();
     assert!(m_pres.is_owned());
-    assert_eq!(&*m_pres, "Example.COM.");
+    assert_eq!(m_pres.as_ref(), "Example.COM.");
 
     let comp = b"\x03com\x00\x07example\xC0\x00";
     let (cref, _) = NameRef::try_parse(comp, 5).unwrap();
@@ -1123,6 +1123,6 @@ mod tests {
       .to_wire_cower::<cower::DefaultPolicy>(NameCase::Preserve)
       .unwrap();
     assert!(c_wire.is_owned());
-    assert_eq!(&*c_wire, plain);
+    assert_eq!(c_wire.as_ref(), plain.as_slice());
   }
 }
