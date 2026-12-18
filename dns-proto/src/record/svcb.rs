@@ -1293,7 +1293,8 @@ mod tests {
   // Appendix B §B.6 V-SF1 through V-SF10: all 10 negative RFC 9460 vectors.
   #[test]
   fn vectors_sf1_through_sf10_negative_rejections() {
-    let cases: [(&str, fn(&ParseError) -> bool); 10] = [
+    type ErrCheck = fn(&ParseError) -> bool;
+    let cases: [(&str, ErrCheck); 10] = [
       // V-SF1: duplicate key 123 (Fig. 11)
       (
         "000100007b000161007b000162",

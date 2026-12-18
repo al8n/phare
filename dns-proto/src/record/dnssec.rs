@@ -1104,7 +1104,7 @@ mod tests {
       ResourceType::Nsec3Param,
       DnsClass::In,
       300,
-      &RdataWrite::Nsec3Param(Nsec3ParamWrite::new(1, 0, 0, b"salt")),
+      &RdataWrite::Nsec3Param(Nsec3ParamWrite::new(1, 0, 0, b"z9q8")),
     )
     .unwrap();
     let n = b.finish().unwrap();
@@ -1129,8 +1129,8 @@ mod tests {
     let Rdata::Nsec3Param(p) = ans.next().unwrap().rdata_view().unwrap() else {
       panic!("expected NSEC3PARAM");
     };
-    assert_eq!(p.salt(), b"salt");
-    debug_probe::assert_withholds_all(&p, b"salt", &["salt"]);
+    assert_eq!(p.salt(), b"z9q8");
+    debug_probe::assert_withholds_all(&p, b"z9q8", &["z9q8"]);
 
     // Compressed RRSIG signer_name rejected.
     let mut bad_rrsig = [0u8; 20];
