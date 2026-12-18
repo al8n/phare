@@ -530,8 +530,7 @@ fn cmp_swap<'a>(a: &mut NameRef<'a>, b: &mut NameRef<'a>) -> usize {
 /// §6.1 canonical order (zero heap allocation, strictly linear O(N) scaling).
 fn run_d7(refs: &[NameRef<'_>]) -> usize {
   let mut acc = 0usize;
-  for chunk in refs.chunks_exact(4) {
-    let (mut a, mut b, mut c, mut d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+  for &[mut a, mut b, mut c, mut d] in refs.as_chunks::<4>().0 {
     acc = acc.wrapping_add(cmp_swap(&mut a, &mut b));
     acc = acc.wrapping_add(cmp_swap(&mut c, &mut d));
     acc = acc.wrapping_add(cmp_swap(&mut a, &mut c));
