@@ -1,5 +1,6 @@
 [workspace]
 members = ["dns-proto", "xtask"]
+exclude = ["dns-proto/fuzz"]
 resolver = "3"
 
 [workspace.package]
