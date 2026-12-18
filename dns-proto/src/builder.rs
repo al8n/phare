@@ -681,7 +681,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   }
 
   /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section
-  /// (RFC 6891 §6.1.1), enforcing root owner name (`0x00`), `TYPE = 41`,
+  /// (RFC 6891 §6.1.1), enforcing root owner name (`0x00`), `OPT` type (`41`),
   /// single-`OPT` uniqueness, option validation, and atomic rollback on error.
   pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
     let cp = self.checkpoint();

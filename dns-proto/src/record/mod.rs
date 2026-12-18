@@ -356,12 +356,12 @@ impl<'a> RecordRef<'a> {
             | ResourceType::Ptr
             | ResourceType::Dname
             | ResourceType::Mx
-            | ResourceType::Srv => {
-              if !rem.is_empty() {
-                return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-                  TrailingRdataDetail::new(cursor.saturating_sub(rdata_start), rdlen),
-                )));
-              }
+            | ResourceType::Srv
+              if !rem.is_empty() =>
+            {
+              return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
+                TrailingRdataDetail::new(cursor.saturating_sub(rdata_start), rdlen),
+              )));
             }
             _ => {}
           }

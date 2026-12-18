@@ -1160,10 +1160,10 @@ mod tests {
     assert_eq!(ede.extra_text(), Ok("Blocked by policy"));
     assert!(opts.next().is_none());
 
-    // Redacted Debug checks.
-    debug_probe::assert_withholds_all(&opt, &rr_wire, &["Blocked", "policy"]);
-    debug_probe::assert_withholds_all(&ede, b"Blocked by policy", &["Blocked", "policy"]);
-    debug_probe::assert_withholds_all(&EdnsOption::Ede(ede), b"Blocked by policy", &["Blocked"]);
+    // Redacted Debug checks (test extra_text markers distinct from `EdeCode::Blocked`).
+    debug_probe::assert_withholds_all(&opt, &rr_wire, &["by policy", "policy"]);
+    debug_probe::assert_withholds_all(&ede, b"Blocked by policy", &["by policy", "policy"]);
+    debug_probe::assert_withholds_all(&EdnsOption::Ede(ede), b"Blocked by policy", &["by policy"]);
     debug_probe::assert_withholds_all(&cookie, &[1, 2, 3, 4, 5, 6, 7, 8], &["\x01\x02\x03\x04"]);
     debug_probe::assert_withholds_all(
       &EdnsOption::Nsid(b"ns-secret-1"),
