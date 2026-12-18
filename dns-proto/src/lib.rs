@@ -23,8 +23,6 @@
 
 // Aliased so heap-gated modules name heap items via `std::` uniformly across
 // `std`, `no_std + alloc`, and `no-atomic` (a CAS-less `no_std` heap).
-// Allowed unused when no heap-gated module is compiled.
-#[allow(unused_extern_crates)]
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
 
@@ -34,17 +32,20 @@ extern crate std;
 #[macro_use]
 mod macros;
 
+mod builder;
 mod class;
 pub mod constants;
 mod error;
 mod flags;
 mod frame;
 mod header;
+mod message;
+mod name;
 mod opcode;
+mod question;
 mod rcode;
+mod record;
 mod rtype;
-// Allowed unused when built without consumers or no-panic shims.
-#[cfg_attr(not(any(test, feature = "test-no-panic")), allow(dead_code))]
 mod swar;
 
 #[cfg(feature = "test-no-panic")]
@@ -60,6 +61,10 @@ mod no_panic_internals;
 #[cfg(test)]
 mod debug_probe;
 
+pub use builder::{
+  BuilderCheckpoint, CompressionMode, CompressionTable, MessageBuilder, RawLabels, RecordSection,
+  WireName,
+};
 pub use class::{DnsClass, MdnsClass};
 pub use constants::{
   DEFAULT_COMPRESSION_TABLE, DEFAULT_EDNS_UDP_SIZE, HEADER_SIZE, MAX_COMPRESSION_OFFSET,
@@ -76,6 +81,13 @@ pub use error::{
 pub use flags::Flags;
 pub use frame::{CompleteFrame, FrameStatus, TcpFrame};
 pub use header::Header;
+pub use message::{MessageView, Questions, Records};
+pub use name::{NameCase, NameLabels, NameRef, PresentationError};
+cfg_heap! {
+  pub use name::Name;
+}
 pub use opcode::Opcode;
+pub use question::QuestionRef;
 pub use rcode::ResponseCode;
+pub use record::RecordRef;
 pub use rtype::{CompressionProfile, LeadNamesLayout, RdataCompression, ResourceType};

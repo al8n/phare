@@ -16,13 +16,18 @@ pub(crate) struct Rendered {
 }
 
 impl Rendered {
+  /// Creates an empty fixed-capacity rendering buffer.
+  pub(crate) const fn empty() -> Self {
+    Self {
+      bytes: [0; CAPACITY],
+      len: 0,
+    }
+  }
+
   /// Formats `args` into a fixed buffer, panicking if the fixture outgrows
   /// [`CAPACITY`].
   pub(crate) fn new(args: core::fmt::Arguments<'_>) -> Self {
-    let mut out = Self {
-      bytes: [0; CAPACITY],
-      len: 0,
-    };
+    let mut out = Self::empty();
     core::fmt::write(&mut out, args).expect("the rendering fits the fixed buffer");
     out
   }
