@@ -32,5 +32,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "parse_edns_and_rdata"
+path = "fuzz_targets/parse_edns_and_rdata.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone fuzz workspace excluded from the root workspace.
 [workspace]

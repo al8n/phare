@@ -35,6 +35,7 @@ mod macros;
 mod builder;
 mod class;
 pub mod constants;
+mod edns;
 mod error;
 mod flags;
 mod frame;
@@ -71,6 +72,12 @@ pub use constants::{
   MAX_LABEL_BYTES, MAX_LABELS, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_POINTER_HOPS, MDNS_HIGH_BIT,
   TCP_FRAME_PREFIX_SIZE,
 };
+pub use edns::{
+  ClientSubnet, DnsCookie, ECS_FAMILY_IPV4, ECS_FAMILY_IPV6, EDNS_OPTION_COOKIE, EDNS_OPTION_DAU,
+  EDNS_OPTION_DHU, EDNS_OPTION_ECS, EDNS_OPTION_EDE, EDNS_OPTION_KEEPALIVE, EDNS_OPTION_N3U,
+  EDNS_OPTION_NSID, EDNS_OPTION_PADDING, EdeCode, EdnsOption, EdnsOptionWrite, EdnsOptions,
+  ExtendedDnsError, KeepaliveTimeout, OptRef, OptWrite, UnknownEdnsOption,
+};
 pub use error::{
   BufferTooShortDetail, BufferTooSmallDetail, CaaErrorReason, CanonicalRdataError, EdnsErrorReason,
   EdnsOptionErrorDetail, EncodeError, FrameError, LabelTooLongDetail, NameError, NameTooLongDetail,
@@ -89,5 +96,9 @@ cfg_heap! {
 pub use opcode::Opcode;
 pub use question::QuestionRef;
 pub use rcode::ResponseCode;
-pub use record::RecordRef;
+pub use record::{
+  A, Aaaa, CanonicalRdataForm, Cname, Dname, Hinfo, HinfoWrite, Mx, MxWrite, NameInput, Ns, Nsec,
+  NsecTypes, NsecWrite, Ptr, Rdata, RdataWrite, RecordRef, Serial, Soa, SoaWrite, Srv, SrvWrite,
+  Txt, TxtSegments, TxtWrite, TypeBitmap,
+};
 pub use rtype::{CompressionProfile, LeadNamesLayout, RdataCompression, ResourceType};

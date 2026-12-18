@@ -3,9 +3,11 @@
 
 use crate::{
   constants::{HEADER_SIZE, MAX_MESSAGE_BYTES},
+  edns::OptRef,
   error::{ParseError, Section},
   header::Header,
   question::QuestionRef,
+  rcode::ResponseCode,
   record::RecordRef,
   rtype::ResourceType,
 };
@@ -202,6 +204,31 @@ impl<'a> MessageView<'a> {
       }
     }
   }
+
+  /// Returns the parsed EDNS0 [`OptRef`] from the Additional section in O(1),
+  /// enforcing RFC 6891 §6.1.1 and §6.1.2 placement rules.
+  #[inline]
+  pub fn edns(&self) -> Result<Option<OptRef<'a>>, ParseError> {
+    let Some(rr) = self.opt_record()? else {
+      return Ok(None);
+    };
+    Ok(Some(OptRef::from_validated_record(
+      rr.raw_rclass(),
+      rr.ttl(),
+      rr.rdata(),
+    )))
+  }
+
+  /// Combines the 4-bit header `RCODE` with the upper 8 bits from the EDNS0
+  /// `OPT` pseudo-RR (if present) into the full 12-bit [`ResponseCode`].
+  pub fn extended_rcode(&self) -> Result<ResponseCode, ParseError> {
+    let low4 = self.header.flags().response_code().header_low4();
+    let upper8 = match self.edns()? {
+      Some(opt) => opt.extended_rcode_upper(),
+      None => 0,
+    };
+    Ok(ResponseCode::from_parts(low4, upper8))
+  }
 }
 
 /// Zero-copy iterator over the Question section of a [`MessageView`].
@@ -352,12 +379,17 @@ mod tests {
     q.qname().write_presentation(&mut pres).unwrap();
     assert_eq!(pres.as_str(), "Example.COM.");
 
-    let opt = view.opt_record().unwrap().unwrap();
-    assert!(opt.name().is_root());
-    assert_eq!(opt.rtype(), ResourceType::Opt);
-    assert_eq!(opt.raw_rclass(), 1232);
-    assert_eq!(opt.ttl(), 0x0000_8000);
-    assert_eq!(opt.rdata().len(), 12);
+    let opt = view.edns().unwrap().unwrap();
+    assert_eq!(opt.udp_payload_size(), 1232);
+    assert!(opt.dnssec_ok());
+    assert_eq!(view.extended_rcode(), Ok(crate::ResponseCode::NoError));
+    let mut opts = opt.options();
+    assert!(matches!(
+      opts.next(),
+      Some(Ok(crate::EdnsOption::Cookie(c)))
+        if c.client() == [1, 2, 3, 4, 5, 6, 7, 8] && c.server().is_none()
+    ));
+    assert!(opts.next().is_none());
 
     debug_probe::assert_withholds_all(&view, &V_M1, &["Example", "COM"]);
     debug_probe::assert_withholds_all(&view.questions(), &V_M1, &["Example", "COM"]);
