@@ -11,6 +11,8 @@ Cargo.lock
 /lcov.info
 /coverage/
 /.rfc-cache/
+**/fuzz/corpus/
+**/fuzz/artifacts/
 *.rlib
 *.rmeta
 __pycache__/
