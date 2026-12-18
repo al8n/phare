@@ -39,5 +39,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "parse_svcb"
+path = "fuzz_targets/parse_svcb.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone fuzz workspace excluded from the root workspace.
 [workspace]
