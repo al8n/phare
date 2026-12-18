@@ -23,7 +23,7 @@
 
 // Aliased so heap-gated modules name heap items via `std::` uniformly across
 // `std`, `no_std + alloc`, and `no-atomic` (a CAS-less `no_std` heap).
-// Allowed unused until heap-gated owned types enter in the next PR.
+// Allowed unused when no heap-gated module is compiled.
 #[allow(unused_extern_crates)]
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
@@ -43,6 +43,8 @@ mod header;
 mod opcode;
 mod rcode;
 mod rtype;
+// Allowed unused when built without consumers or no-panic shims.
+#[cfg_attr(not(any(test, feature = "test-no-panic")), allow(dead_code))]
 mod swar;
 
 #[cfg(feature = "test-no-panic")]

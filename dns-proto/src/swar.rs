@@ -92,7 +92,6 @@ const fn has_zero_byte(x: u64) -> u64 {
 /// Returns the index of the first `b'.'` or `b'\\'` byte in `bytes`, scanning
 /// 8 bytes per iteration.
 #[inline]
-#[allow(dead_code)] // Used by presentation-name scanning in subsequent PRs and no-panic shims.
 pub(crate) fn find_dot_or_backslash(bytes: &[u8]) -> Option<usize> {
   let (chunks, tail) = bytes.as_chunks::<8>();
   let mut offset = 0usize;
@@ -180,7 +179,7 @@ mod tests {
       let base = [b'a'; 24];
       assert_eq!(find_dot_or_backslash(&base[..len]), None);
       for pos in 0..len {
-        for needle in [b'.', b'\\'] {
+        for needle in *b".\\" {
           let mut buf = [b'a'; 24];
           buf[pos] = needle;
           assert_eq!(find_dot_or_backslash(&buf[..len]), Some(pos));
