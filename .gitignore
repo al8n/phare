@@ -1,0 +1,15 @@
+**.idea/
+**target/
+**Cargo.lock
+**/*.rs.bk
+/target
+Cargo.lock
+/docs/
+.DS_Store
+/cobertura.xml
+/tarpaulin-report.html
+/lcov.info
+/coverage/
+*.rlib
+*.rmeta
+__pycache__/
