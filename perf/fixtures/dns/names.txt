@@ -1,0 +1,16 @@
+www.example.com.
+api.edge.example.com.
+cdn-01.assets.example.com.
+cdn-02.assets.example.com.
+doh.dns.example.org.
+mail.mx.example.net.
+_https._tcp.app.example.com.
+_sip._tls.voice.example.org.
+Edge-Node-01.EU.Example.COM.
+Edge-Node-02.US.Example.COM.
+ns1.auth.example.com.
+ns2.auth.example.com.
+metrics.internal.example.net.
+service-a.cluster.local.
+service-b.cluster.local.
+sub.deep.zone.example.org.
