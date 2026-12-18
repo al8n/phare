@@ -228,7 +228,9 @@ where
           NameTooLongDetail::new(wire_octets),
         )));
       };
-      dst.copy_from_slice(label);
+      if dst.len() == label.len() {
+        dst.copy_from_slice(label);
+      }
       scratch_rest = next_scratch;
 
       let Some(slot) = out_labels.get_mut(nlabels) else {
@@ -836,7 +838,9 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
         self.out.len(),
       )));
     };
-    dst.copy_from_slice(bytes);
+    if dst.len() == bytes.len() {
+      dst.copy_from_slice(bytes);
+    }
     self.cursor = end;
     Ok(())
   }

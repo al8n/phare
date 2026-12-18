@@ -108,7 +108,9 @@ impl Name {
   pub fn to_lowercase(&self) -> Self {
     let mut stack = [0u8; MAX_NAME_BYTES];
     let len = self.wire.len().min(MAX_NAME_BYTES);
-    if let (Some(src), Some(dst)) = (self.wire.get(..len), stack.get_mut(..len)) {
+    if let (Some(src), Some(dst)) = (self.wire.get(..len), stack.get_mut(..len))
+      && dst.len() == src.len()
+    {
       dst.copy_from_slice(src);
       swar::make_ascii_lowercase(dst);
       Self {
@@ -197,7 +199,9 @@ impl Hash for Name {
   fn hash<H: Hasher>(&self, state: &mut H) {
     let mut lower = [0u8; MAX_NAME_BYTES];
     let len = self.wire.len().min(MAX_NAME_BYTES);
-    if let (Some(src), Some(dst)) = (self.wire.get(..len), lower.get_mut(..len)) {
+    if let (Some(src), Some(dst)) = (self.wire.get(..len), lower.get_mut(..len))
+      && dst.len() == src.len()
+    {
       dst.copy_from_slice(src);
       swar::make_ascii_lowercase(dst);
       state.write(dst);

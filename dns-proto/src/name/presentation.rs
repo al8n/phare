@@ -69,10 +69,11 @@ fn write_decimal_escape(out: &mut impl fmt::Write, mut b: u8) -> fmt::Result {
     b = b.wrapping_sub(10);
   }
   let ones = b'0'.wrapping_add(b);
-  out.write_char('\\')?;
-  out.write_char(char::from(hundreds))?;
-  out.write_char(char::from(tens))?;
-  out.write_char(char::from(ones))
+  let buf = [b'\\', hundreds, tens, ones];
+  match core::str::from_utf8(&buf) {
+    Ok(s) => out.write_str(s),
+    Err(_) => Ok(()),
+  }
 }
 
 /// Writes `name` in canonical RFC 1035 §5.1 presentation format with a trailing
@@ -97,14 +98,19 @@ pub(crate) fn write_presentation(
       match b {
         b'.' => out.write_str("\\.")?,
         b'\\' => out.write_str("\\\\")?,
-        0x21..=0x7E => out.write_char(char::from(b))?,
+        0x21..=0x7E => {
+          let buf = [b];
+          if let Ok(s) = core::str::from_utf8(&buf) {
+            out.write_str(s)?;
+          }
+        }
         other => write_decimal_escape(out, other)?,
       }
     }
-    out.write_char('.')?;
+    out.write_str(".")?;
   }
   if !any_label {
-    out.write_char('.')?;
+    out.write_str(".")?;
   }
   Ok(())
 }
@@ -306,7 +312,9 @@ pub(crate) fn parse_presentation_into_wire(
         }
         let body_start = out_pos.wrapping_add(1);
         let body_end = body_start.wrapping_add(len);
-        if let Some(dst) = wire.get_mut(body_start..body_end) {
+        if let Some(dst) = wire.get_mut(body_start..body_end)
+          && dst.len() == rem.len()
+        {
           dst.copy_from_slice(rem);
         }
         out_pos = body_end;
@@ -335,6 +343,7 @@ pub(crate) fn parse_presentation_into_wire(
           let body_start = out_pos.wrapping_add(1);
           let body_end = body_start.wrapping_add(rel);
           if let (Some(src), Some(dst)) = (bytes.get(pos..hit), wire.get_mut(body_start..body_end))
+            && dst.len() == src.len()
           {
             dst.copy_from_slice(src);
           }

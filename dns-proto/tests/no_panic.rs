@@ -39,7 +39,9 @@ impl fmt::Write for FixedFmt<'_> {
     let Some(dst) = self.buf.get_mut(self.len..end) else {
       return Err(fmt::Error);
     };
-    dst.copy_from_slice(s.as_bytes());
+    if dst.len() == s.len() {
+      dst.copy_from_slice(s.as_bytes());
+    }
     self.len = end;
     Ok(())
   }
@@ -315,14 +317,14 @@ fn wire_primitives_names_messages_and_builder_are_panic_free() {
     ) > 0
   );
 
-  let built_len = shim_message_builder_roundtrip(
+  let built_len = black_box(shim_message_builder_roundtrip(
     black_box(out.as_mut_slice()),
     black_box("Example\\.1.COM."),
     black_box(b"host"),
     black_box(&[192, 0, 2, 1]),
     black_box(CompressionMode::Unicast),
     black_box(NameCase::Preserve),
-  );
+  ));
   assert!(built_len > 12);
   assert!(shim_message_view_parse(black_box(&out[..built_len])) > 0);
   assert_eq!(shim_message_view_parse(black_box(&out[..4])), 0);

@@ -417,7 +417,16 @@ impl<'a> NameRef<'a> {
     for label in self.labels() {
       let label = label?;
       let len = label.len();
-      let end = cursor.saturating_add(1).saturating_add(len);
+      let Some(body_start) = cursor.checked_add(1) else {
+        return Err(CanonicalRdataError::BufferTooSmall(
+          BufferTooSmallDetail::new(usize::MAX, out.len()),
+        ));
+      };
+      let Some(end) = body_start.checked_add(len) else {
+        return Err(CanonicalRdataError::BufferTooSmall(
+          BufferTooSmallDetail::new(usize::MAX, out.len()),
+        ));
+      };
       if end > out.len() {
         return Err(CanonicalRdataError::BufferTooSmall(
           BufferTooSmallDetail::new(end.saturating_add(1), out.len()),
@@ -429,8 +438,9 @@ impl<'a> NameRef<'a> {
           *len_slot = len as u8;
         }
       }
-      let body_start = cursor.wrapping_add(1);
-      if let Some(dst) = out.get_mut(body_start..end) {
+      if let Some(dst) = out.get_mut(body_start..end)
+        && dst.len() == label.len()
+      {
         dst.copy_from_slice(label);
         if case == NameCase::Lowercase {
           swar::make_ascii_lowercase(dst);
