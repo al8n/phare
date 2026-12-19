@@ -25,14 +25,15 @@ use core::{
   net::{Ipv4Addr, Ipv6Addr},
 };
 use dns_proto::{
-  __no_panic_internals as internal, CaaWrite, CanonicalRdataForm, ClientSubnet, CompressionMode,
-  CompressionProfile, DnsClass, DnsCookie, Dnskey, DnskeyWrite, DsWrite, ECS_FAMILY_IPV4, EdeCode,
-  EdnsOption, EdnsOptionWrite, ExtendedDnsError, Flags, FrameStatus, Header, HinfoWrite,
-  KeepaliveTimeout, MdnsClass, MessageBuilder, MessageView, MxWrite, NameCase, NameRef, NaptrWrite,
-  Nsec3ParamWrite, Nsec3Write, NsecWrite, Opcode, OptWrite, RawLabels, Rdata, RdataCompression,
-  RdataWrite, RecordSection, ResourceType, ResponseCode, RrsigWrite, Serial, SoaWrite, SrvWrite,
-  SshfpWrite, SvcParam, SvcParamWrite, SvcbWrite, TcpFrame, TlsaWrite, TsigWrite, TxtWrite,
-  TypeBitmap, UnknownSvcParam,
+  __no_panic_internals as internal, A, Aaaa, Caa, CaaWrite, CanonicalRdataForm, ClientSubnet,
+  Cname, CompressionMode, CompressionProfile, Dname, DnsClass, DnsCookie, Dnskey, DnskeyWrite, Ds,
+  DsWrite, ECS_FAMILY_IPV4, EdeCode, EdnsOption, EdnsOptionWrite, ExtendedDnsError, Flags,
+  FrameStatus, Header, Hinfo, HinfoWrite, KeepaliveTimeout, MdnsClass, MessageBuilder, MessageView,
+  Mx, MxWrite, NameCase, NameRef, Naptr, NaptrWrite, Ns, Nsec, Nsec3, Nsec3Param, Nsec3ParamWrite,
+  Nsec3Write, NsecWrite, Opcode, OptWrite, Ptr, RawLabels, Rdata, RdataCompression, RdataWrite,
+  RecordSection, ResourceType, ResponseCode, Rrsig, RrsigWrite, Serial, Soa, SoaWrite, Srv,
+  SrvWrite, Sshfp, SshfpWrite, SvcParam, SvcParamWrite, Svcb, SvcbWrite, TcpFrame, Tlsa, TlsaWrite,
+  Tsig, TsigWrite, TxtWrite, TypeBitmap, UnknownSvcParam,
 };
 
 struct FixedFmt<'a> {
@@ -689,6 +690,64 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over streaming `MessageBuilder::push_txt_record_raw` and standalone
+  /// `TypeBitmap::encode_into`.
+  fn shim_streaming_txt_and_bitmap_encode(
+    out: &mut [u8],
+    bitmap_out: &mut [u8],
+    name: &str,
+    segs: &[&[u8]],
+    normalise_empty: bool,
+    types: &[ResourceType],
+  ) -> usize {
+    let mut acc = TypeBitmap::encode_into(types, bitmap_out).unwrap_or(0);
+    if let Ok(mut b) = MessageBuilder::<8>::try_new(out, Header::query(0x4242)) {
+      let _ = b.push_txt_record_raw(
+        RecordSection::Answer,
+        name,
+        DnsClass::In.with_mdns_bit(true),
+        120,
+        segs.iter().copied(),
+        normalise_empty,
+      );
+      acc = acc.wrapping_add(b.finish().unwrap_or(0));
+    }
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over every standalone RDATA `try_parse` entry point including
+  /// defensive `(message, rdata_start, rdata_len)` bounds checks.
+  fn shim_standalone_rdata_try_parse(raw: &[u8], start: usize, len: usize) -> usize {
+    let mut acc = 0usize;
+    acc = acc.wrapping_add(usize::from(A::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Aaaa::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Ns::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Cname::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Ptr::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Dname::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Soa::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Hinfo::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Mx::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Srv::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Nsec::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Svcb::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Caa::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Naptr::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Tlsa::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Sshfp::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Ds::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Rrsig::try_parse(raw, start, len).is_ok()));
+    acc = acc.wrapping_add(usize::from(Dnskey::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Nsec3::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Nsec3Param::try_parse(raw).is_ok()));
+    acc = acc.wrapping_add(usize::from(Tsig::try_parse(raw, start, len).is_ok()));
+    acc
+  }
+}
+
 #[test]
 fn wire_primitives_names_messages_and_builder_are_panic_free() {
   let wire = Header::query(0x1234).with_question_count(1).to_bytes();
@@ -865,6 +924,42 @@ fn wire_primitives_names_messages_and_builder_are_panic_free() {
       black_box(&[1, 2, 3, 4]),
       black_box(nsec_types.as_slice()),
     ) > sec_acc
+  );
+
+  let mut txt_out = [0u8; 128];
+  let mut bm_out = [0u8; 64];
+  let txt_segs: [&[u8]; 2] = [b"txtvers=1", b"path=/"];
+  assert!(
+    shim_streaming_txt_and_bitmap_encode(
+      black_box(txt_out.as_mut_slice()),
+      black_box(bm_out.as_mut_slice()),
+      black_box("svc._http._tcp.local."),
+      black_box(txt_segs.as_slice()),
+      black_box(true),
+      black_box(nsec_types.as_slice()),
+    ) > 12
+  );
+  assert!(
+    shim_streaming_txt_and_bitmap_encode(
+      black_box(txt_out.as_mut_slice()),
+      black_box(bm_out.as_mut_slice()),
+      black_box("svc._http._tcp.local."),
+      black_box(&[]),
+      black_box(false),
+      black_box(&[]),
+    ) >= 12
+  );
+
+  assert!(
+    shim_standalone_rdata_try_parse(
+      black_box(b"\x04host\x05local\x00".as_slice()),
+      black_box(0),
+      black_box(12),
+    ) >= 4
+  );
+  assert_eq!(
+    shim_standalone_rdata_try_parse(black_box(&[]), black_box(100), black_box(50)),
+    0
   );
 }
 
