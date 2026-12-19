@@ -13,13 +13,17 @@ categories = ["network-programming", "no-std", "embedded", "encoding", "parser-i
 
 [features]
 default = ["std"]
-std = []
-alloc = []
-no-atomic = []
-# Internal: compiles `tests/no_panic.rs`. Implies `std`.
+std = ["cower?/std"]
+alloc = ["cower?/alloc"]
+no-atomic = ["cower?/alloc"]
+cower = ["dep:cower"]
+# Internal: compiles `tests/no_panic.rs` (and `tests/no_panic_cower.rs` with `cower`). Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: one shim (`shim_lie`) with a reachable panic.
 test-no-panic-lie = ["test-no-panic"]
+
+[dependencies]
+cower = { workspace = true, optional = true }
 
 [dev-dependencies]
 no-panic.workspace = true

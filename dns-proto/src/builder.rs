@@ -680,6 +680,82 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     Ok(())
   }
 
+  /// Appends a `TXT` resource record with a raw 16-bit `CLASS`, streaming
+  /// character-string segments directly from `segments` into the output buffer
+  /// with zero heap allocation and no fixed stack segment-count cap.
+  ///
+  /// Validates every segment length against the 255-octet DNS character-string
+  /// limit (RFC 1035 §3.3), enforces DNS section order and `u16` `RDLENGTH`
+  /// bounds, and rolls back the builder state atomically on any error.
+  ///
+  /// When `segments` yields zero items and `normalise_empty` is `true`, emits
+  /// a single empty character-string (`[0x00]`, RFC 1035 §3.3.14 / RFC 6763
+  /// §6.1); when `normalise_empty` is `false`, emits zero-byte `TXT` `RDATA`.
+  pub fn push_txt_record_raw<N, I, S>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    raw_rclass: u16,
+    ttl: u32,
+    segments: I,
+    normalise_empty: bool,
+  ) -> Result<(), EncodeError>
+  where
+    N: WireName + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+  {
+    let cp = self.checkpoint();
+    let res =
+      self.push_txt_record_raw_inner(section, name, raw_rclass, ttl, segments, normalise_empty);
+    if res.is_err() {
+      self.restore(cp);
+    }
+    res
+  }
+
+  fn push_txt_record_raw_inner<N, I, S>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    raw_rclass: u16,
+    ttl: u32,
+    segments: I,
+    normalise_empty: bool,
+  ) -> Result<(), EncodeError>
+  where
+    N: WireName + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+  {
+    let target_section = section.as_section();
+    self.advance_section(target_section)?;
+    self.write_name(name, true)?;
+    self.write_rr_fixed_header(ResourceType::Txt, raw_rclass, ttl, 0)?;
+    let rdlen_offset = self.cursor.saturating_sub(2);
+    let rdata_start = self.cursor;
+    let mut saw_any = false;
+    for seg in segments {
+      saw_any = true;
+      let bytes = seg.as_ref();
+      let Ok(len) = u8::try_from(bytes.len()) else {
+        return Err(EncodeError::InvalidTxtSegmentLen(bytes.len()));
+      };
+      self.write_u8(len)?;
+      self.write_slice(bytes)?;
+    }
+    if !saw_any && normalise_empty {
+      self.write_u8(0)?;
+    }
+    let rdata_len = self.cursor.saturating_sub(rdata_start);
+    let Ok(rdlen) = u16::try_from(rdata_len) else {
+      return Err(EncodeError::RdataTooLong(rdata_len));
+    };
+    self.patch_u16(rdlen_offset, rdlen)?;
+    self.increment_section_count(target_section)?;
+    Ok(())
+  }
+
   /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section
   /// (RFC 6891 §6.1.1), enforcing root owner name (`0x00`), `OPT` type (`41`),
   /// single-`OPT` uniqueness, option validation, and atomic rollback on error.
@@ -1191,6 +1267,142 @@ mod tests {
 
     // MAX_MESSAGE_BYTES limit check.
     let _ = MAX_MESSAGE_BYTES;
+  }
+
+  #[test]
+  fn push_txt_record_raw_streaming_and_atomic_rollback() {
+    use crate::record::{Rdata, Txt};
+
+    let mut out = [0u8; 256];
+    let mut b =
+      MessageBuilder::<16>::try_new(&mut out, Header::response_for(&Header::query(0x4242)))
+        .unwrap();
+
+    // 1. Empty iterator with normalise_empty = true emits a single [0x00] character-string.
+    let flush_in = DnsClass::In.with_mdns_bit(true);
+    b.push_txt_record_raw(
+      RecordSection::Answer,
+      "svc._http._tcp.local.",
+      flush_in,
+      120,
+      core::iter::empty::<&[u8]>(),
+      true,
+    )
+    .unwrap();
+
+    // 2. Empty iterator with normalise_empty = false emits zero-byte RDATA.
+    b.push_txt_record_raw(
+      RecordSection::Answer,
+      "empty._http._tcp.local.",
+      DnsClass::In.to_u16(),
+      120,
+      core::iter::empty::<&str>(),
+      false,
+    )
+    .unwrap();
+
+    // 3. Multi-segment streaming iterator (works with &str / &[u8] via AsRef<[u8]>).
+    let segs = ["txtvers=1", "", "path=/api"];
+    b.push_txt_record_raw(
+      RecordSection::Additional,
+      "svc._http._tcp.local.",
+      flush_in,
+      4500,
+      segs,
+      true,
+    )
+    .unwrap();
+
+    let len_before_errs = b.len();
+    let ans_before = b.header().answer_count();
+    let add_before = b.header().additional_count();
+
+    // 4. Segment > 255 bytes must fail with InvalidTxtSegmentLen and roll back atomically.
+    let too_long = [b'a'; 256];
+    let segs_bad: [&[u8]; 2] = [b"ok", &too_long];
+    assert_eq!(
+      b.push_txt_record_raw(
+        RecordSection::Additional,
+        "bad._http._tcp.local.",
+        DnsClass::In.to_u16(),
+        60,
+        segs_bad,
+        true,
+      ),
+      Err(EncodeError::InvalidTxtSegmentLen(256))
+    );
+    assert_eq!(b.len(), len_before_errs);
+    assert_eq!(b.header().answer_count(), ans_before);
+    assert_eq!(b.header().additional_count(), add_before);
+
+    // 5. Section ordering violation (Answer after Additional) must fail and roll back.
+    assert!(matches!(
+      b.push_txt_record_raw(
+        RecordSection::Answer,
+        "late._http._tcp.local.",
+        DnsClass::In.to_u16(),
+        60,
+        ["k=v"],
+        true,
+      ),
+      Err(EncodeError::SectionOrder(d))
+        if d.current() == Section::Additional && d.attempted() == Section::Answer
+    ));
+    assert_eq!(b.len(), len_before_errs);
+    assert_eq!(b.header().answer_count(), ans_before);
+    assert_eq!(b.header().additional_count(), add_before);
+
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert_eq!(view.answers().len(), 2);
+    assert_eq!(view.additional().len(), 1);
+
+    let mut answers = view.answers();
+    let a0 = answers.next().unwrap();
+    assert_eq!(a0.raw_rclass(), flush_in);
+    assert_eq!(a0.rdata(), &[0x00]);
+    let mut t0 = Txt::try_parse(a0.rdata()).unwrap().segments();
+    assert_eq!(t0.next(), Some(b"".as_slice()));
+    assert_eq!(t0.next(), None);
+
+    let a1 = answers.next().unwrap();
+    assert!(a1.rdata().is_empty());
+    assert_eq!(Txt::try_parse(a1.rdata()).unwrap().segments().next(), None);
+
+    let add0 = view.additional().next().unwrap();
+    let Rdata::Txt(txt) = add0.rdata_view().unwrap() else {
+      panic!("expected TXT RDATA");
+    };
+    let mut it = txt.segments();
+    assert_eq!(it.next(), Some(b"txtvers=1".as_slice()));
+    assert_eq!(it.next(), Some(b"".as_slice()));
+    assert_eq!(it.next(), Some(b"path=/api".as_slice()));
+    assert_eq!(it.next(), None);
+
+    // 6. Buffer overflow mid-stream rolls back cursor, header counts, and section cleanly.
+    let mut small = [0u8; 40];
+    let mut b2 =
+      MessageBuilder::<8>::try_new(&mut small, Header::response_for(&Header::query(0x1111)))
+        .unwrap();
+    let cp_len = b2.len();
+    let overflow = b2.push_txt_record_raw(
+      RecordSection::Answer,
+      "overflow.local.",
+      DnsClass::In.to_u16(),
+      10,
+      ["aaaaaaaaaa", "bbbbbbbbbb"],
+      true,
+    );
+    assert!(matches!(overflow, Err(EncodeError::BufferTooSmall(_))));
+    assert_eq!(b2.len(), cp_len);
+    assert_eq!(b2.header().answer_count(), 0);
+    // Because section rolled back to Question, pushing a Question still succeeds.
+    b2.push_question("ok.local.", ResourceType::Txt, DnsClass::In)
+      .unwrap();
+    let n2 = b2.finish().unwrap();
+    let v2 = MessageView::try_parse(&small[..n2]).unwrap();
+    assert_eq!(v2.questions().len(), 1);
+    assert_eq!(v2.answers().len(), 0);
   }
 
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

@@ -8,7 +8,7 @@ use crate::{
     BufferTooShortDetail, EncodeError, ParseError, SvcParamErrorDetail, SvcParamErrorReason,
   },
   name::NameRef,
-  record::NameInput,
+  record::{NameInput, core::checked_rdata_bounds},
 };
 use core::{
   fmt,
@@ -370,12 +370,12 @@ impl<'a> Svcb<'a> {
   /// (`ParseError::UnexpectedCompression`), ignores any `SvcParams` in
   /// AliasMode (`priority` `0`), and runs full O(1)-stack RFC 9460 / RFC 9461
   /// validation in ServiceMode (`priority` non-zero).
-  pub(crate) fn try_parse(
+  pub fn try_parse(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(&[p0, p1]) = rdata.first_chunk::<2>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(

@@ -6,7 +6,10 @@ use crate::{
   builder::MessageBuilder,
   error::{BufferTooShortDetail, CaaErrorReason, EncodeError, ParseError, TrailingRdataDetail},
   name::NameRef,
-  record::{NameInput, core::parse_character_string},
+  record::{
+    NameInput,
+    core::{checked_rdata_bounds, parse_character_string},
+  },
   rtype::ResourceType,
 };
 use core::fmt;
@@ -40,7 +43,7 @@ impl fmt::Debug for Caa<'_> {
 
 impl<'a> Caa<'a> {
   /// Parses and validates a `CAA` RDATA slice per RFC 8659 §4.1.
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[flags, tag_len], rest)) = rdata.split_first_chunk::<2>() else {
       return Err(ParseError::MalformedCaa(CaaErrorReason::Truncated));
     };
@@ -166,12 +169,12 @@ impl fmt::Debug for Naptr<'_> {
 impl<'a> Naptr<'a> {
   /// Parses a `NAPTR` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
   /// inside `message`, supporting decompression of `replacement` per RFC 3597 §4.
-  pub(crate) fn try_parse(
+  pub fn try_parse(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some((&[o0, o1, p0, p1], rest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -363,7 +366,7 @@ impl<'a> Tlsa<'a> {
   }
 
   /// Parses a `TLSA` RDATA slice (`len >= 3`).
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[cert_usage, selector, matching_type], cert_assoc_data)) =
       rdata.split_first_chunk::<3>()
     else {
@@ -437,7 +440,7 @@ impl<'a> Sshfp<'a> {
   }
 
   /// Parses an `SSHFP` RDATA slice (`len >= 2`).
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[algorithm, fp_type], fingerprint)) = rdata.split_first_chunk::<2>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Sshfp));
     };

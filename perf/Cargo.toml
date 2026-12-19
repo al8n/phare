@@ -1,0 +1,26 @@
+[package]
+name = "perf"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# Every target is declared below. Files under `benches/` are modules of the two
+# targets, never standalone targets.
+autobenches = false
+
+[dependencies]
+dns-proto = { workspace = true, features = ["std"] }
+
+[[bench]]
+name = "peak_alloc"
+path = "benches/peak_alloc.rs"
+harness = false
+
+[[bench]]
+name = "wall_clock"
+path = "benches/wall_clock.rs"
+harness = false
+
+[lints]
+workspace = true

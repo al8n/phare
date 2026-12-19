@@ -305,6 +305,164 @@ impl<'a> RecordRef<'a> {
     }
   }
 
+  cfg_cower_heap! {
+    /// Returns this record's `RDATA` in self-contained canonical wire form as a
+    /// [`cower::Cow<'a, [u8], P>`](cower::Cow).
+    ///
+    /// Borrows `self.rdata()` directly with zero heap allocation for opaque
+    /// types, validated `A`/`AAAA`/`TXT` records (borrowing static `&[0x00]`
+    /// when normalizing empty `TXT`), and any compressible type whose embedded
+    /// domain names are already uncompressed and already satisfy `form.case()`.
+    pub fn canonical_rdata_to_cower<P>(
+      &self,
+      form: CanonicalRdataForm,
+    ) -> Result<cower::Cow<'a, [u8], P>, ParseError>
+    where
+      P: ?Sized,
+      [u8]: cower::ToOwned<P>,
+      <[u8] as cower::ToOwned<P>>::Owned: From<std::vec::Vec<u8>>,
+    {
+      let raw = self.rdata();
+      match self.rtype {
+        ResourceType::Txt => {
+          let _ = Txt::try_parse(raw)?;
+          if raw.is_empty() && form.normalise_empty_txt() {
+            return Ok(cower::Cow::borrowed(&[0u8]));
+          }
+          return Ok(cower::Cow::borrowed(raw));
+        }
+        ResourceType::A => {
+          let _ = A::try_parse(raw)?;
+          return Ok(cower::Cow::borrowed(raw));
+        }
+        ResourceType::Aaaa => {
+          let _ = Aaaa::try_parse(raw)?;
+          return Ok(cower::Cow::borrowed(raw));
+        }
+        _ => {}
+      }
+
+      if self.is_already_canonical(form)? {
+        return Ok(cower::Cow::borrowed(raw));
+      }
+
+      let mut out = std::vec::Vec::new();
+      self.write_canonical_rdata_vec(form, &mut out)?;
+      Ok(cower::Cow::owned(out.into()))
+    }
+
+    fn is_already_canonical(&self, form: CanonicalRdataForm) -> Result<bool, ParseError> {
+      let name_ok = |name: &NameRef<'_>| {
+        name
+          .as_uncompressed_wire()
+          .is_some_and(|w| form.case() == NameCase::Preserve || !w.iter().any(u8::is_ascii_uppercase))
+      };
+      match self.rtype.rdata_compression(form.profile()) {
+        RdataCompression::Opaque => Ok(true),
+        RdataCompression::LeadNames(layout) => {
+          let rdata_start = usize::from(self.rdata_start);
+          let rdlen = usize::from(self.rdlength);
+          let rdata_end = rdata_start.saturating_add(rdlen);
+          let lead = layout.lead();
+          if lead > rdlen {
+            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+              lead,
+              rdata_start,
+              rdlen,
+            )));
+          }
+          let mut cursor = rdata_start.saturating_add(lead);
+          let mut already = true;
+          for _ in 0..layout.names() {
+            let (name, consumed) = NameRef::try_parse(self.message, cursor)?;
+            let next_cursor = cursor.saturating_add(consumed);
+            if next_cursor > rdata_end {
+              return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+                consumed,
+                cursor,
+                rdata_end.saturating_sub(cursor),
+              )));
+            }
+            if !name_ok(&name) {
+              already = false;
+            }
+            cursor = next_cursor;
+          }
+          let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+          match self.rtype {
+            ResourceType::Nsec => {
+              let _ = TypeBitmap::try_parse(rem)?;
+            }
+            ResourceType::Soa => {
+              if rem.len() < 20 {
+                return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+                  20,
+                  cursor,
+                  rem.len(),
+                )));
+              }
+              if rem.len() > 20 {
+                return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+                  rdlen.saturating_sub(rem.len()).saturating_add(20),
+                  rdlen,
+                )));
+              }
+            }
+            ResourceType::Ns
+            | ResourceType::Cname
+            | ResourceType::Ptr
+            | ResourceType::Dname
+            | ResourceType::Mx
+            | ResourceType::Srv
+              if !rem.is_empty() =>
+            {
+              return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+                cursor.saturating_sub(rdata_start),
+                rdlen,
+              )));
+            }
+            _ => {}
+          }
+          Ok(already)
+        }
+        RdataCompression::Naptr => {
+          let rdata_start = usize::from(self.rdata_start);
+          let rdlen = usize::from(self.rdlength);
+          let rdata_end = rdata_start.saturating_add(rdlen);
+          if rdlen < 4 {
+            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+              4,
+              rdata_start,
+              rdlen,
+            )));
+          }
+          let mut cursor = rdata_start.saturating_add(4);
+          for _ in 0..3 {
+            let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+            let (val, _) = self::core::parse_character_string(rem)?;
+            cursor = cursor.saturating_add(1usize.saturating_add(val.len()));
+          }
+          let (replacement, consumed) = NameRef::try_parse(self.message, cursor)?;
+          let next_cursor = cursor.saturating_add(consumed);
+          if next_cursor > rdata_end {
+            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+              consumed,
+              cursor,
+              rdata_end.saturating_sub(cursor),
+            )));
+          }
+          if next_cursor < rdata_end {
+            return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+              next_cursor.saturating_sub(rdata_start),
+              rdlen,
+            )));
+          }
+          Ok(name_ok(&replacement))
+        }
+      }
+    }
+  }
+
   fn write_canonical_rdata_sink<S: CanonicalSink>(
     &self,
     form: CanonicalRdataForm,
@@ -1301,5 +1459,91 @@ mod tests {
       panic!("expected SRV");
     };
     assert!(m_srv.target().as_uncompressed_wire().is_none());
+  }
+
+  #[cfg(all(
+    feature = "cower",
+    any(feature = "std", feature = "alloc", feature = "no-atomic")
+  ))]
+  #[test]
+  fn canonical_rdata_to_cower_borrows_when_already_canonical() {
+    // 1. Opaque / A / empty TXT normalized -> borrowed zero-alloc.
+    let mut buf = [0u8; 256];
+    let mut b = MessageBuilder::<16>::try_new(&mut buf, Header::query(90))
+      .unwrap()
+      .with_compression_mode(CompressionMode::Unicast);
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::A,
+      DnsClass::In,
+      60,
+      &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 1)),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::Txt,
+      DnsClass::In,
+      60,
+      &RdataWrite::Txt(TxtWrite::new(&[])),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::Srv,
+      DnsClass::In,
+      60,
+      &RdataWrite::Srv(SrvWrite::new(0, 0, 443, "host.example.com.".into())),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "example.com.",
+      ResourceType::Mx,
+      DnsClass::In,
+      60,
+      &RdataWrite::Mx(MxWrite::new(10, "mail.example.com.".into())),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&buf[..n]).unwrap();
+    let mut ans = view.answers();
+
+    let a_rr = ans.next().unwrap();
+    let a_cow = a_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL)
+      .unwrap();
+    assert!(a_cow.is_borrowed());
+    assert_eq!(a_cow.as_ref(), &[192, 0, 2, 1][..]);
+
+    let txt_rr = ans.next().unwrap();
+    let txt_norm = txt_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::MDNS_FOLDED)
+      .unwrap();
+    assert!(txt_norm.is_borrowed());
+    assert_eq!(txt_norm.as_ref(), &[0x00][..]);
+
+    // Uncompressed lowercase SRV -> borrowed zero-alloc!
+    let srv_rr = ans.next().unwrap();
+    let srv_cow = srv_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::MDNS_FOLDED)
+      .unwrap();
+    assert!(srv_cow.is_borrowed());
+
+    // Compressed MX -> owned expanded!
+    let mx_rr = ans.next().unwrap();
+    let mx_cow = mx_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL)
+      .unwrap();
+    assert!(mx_cow.is_owned());
+    let mut vec = std::vec::Vec::new();
+    mx_rr
+      .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut vec)
+      .unwrap();
+    assert_eq!(mx_cow.as_ref(), vec.as_slice());
   }
 }
