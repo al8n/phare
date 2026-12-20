@@ -2,7 +2,6 @@
 //! `doc(cfg(...))` attributes so tier predicates stay in lockstep.
 
 /// Items that require an allocator (`std`, `alloc`, or `no-atomic`).
-#[allow(unused_macros)]
 macro_rules! cfg_heap {
   ($($item:item)*) => {
     $(

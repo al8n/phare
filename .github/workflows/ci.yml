@@ -205,3 +205,30 @@ jobs:
           }
 
           lie_check dns-proto CARGO_PROFILE_RELEASE_LTO=fat
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            dns-proto/fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz all targets — dns-proto (bounded smoke)
+        working-directory: dns-proto
+        run: |
+          for target in $(cargo fuzz list); do
+            if [ -d "fuzz/seeds/$target" ]; then
+              mkdir -p "fuzz/corpus/$target"
+              cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            else
+              cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            fi
+          done

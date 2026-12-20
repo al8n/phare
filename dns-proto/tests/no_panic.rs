@@ -1,4 +1,5 @@
-//! Link-time panic-freedom verification for `dns-proto` core wire primitives.
+//! Link-time panic-freedom verification for `dns-proto` wire parsers, names,
+//! messages, and bare `no_alloc` builder.
 //!
 //! Built in `--release` with `CARGO_PROFILE_RELEASE_LTO=fat` so the optimizer
 //! proves every shimmed entry point across the crate boundary lowers to zero
@@ -18,11 +19,33 @@ macro_rules! no_panic_shim {
   };
 }
 
-use core::hint::black_box;
+use core::{fmt, hint::black_box};
 use dns_proto::{
-  __no_panic_internals as internal, CompressionProfile, DnsClass, Flags, FrameStatus, Header,
-  MdnsClass, Opcode, RdataCompression, ResourceType, ResponseCode, TcpFrame,
+  __no_panic_internals as internal, CompressionMode, CompressionProfile, DnsClass, Flags,
+  FrameStatus, Header, MdnsClass, MessageBuilder, MessageView, NameCase, NameRef, Opcode,
+  RawLabels, RdataCompression, RecordSection, ResourceType, ResponseCode, TcpFrame,
 };
+
+struct FixedFmt<'a> {
+  buf: &'a mut [u8],
+  len: usize,
+}
+
+impl fmt::Write for FixedFmt<'_> {
+  fn write_str(&mut self, s: &str) -> fmt::Result {
+    let Some(end) = self.len.checked_add(s.len()) else {
+      return Err(fmt::Error);
+    };
+    let Some(dst) = self.buf.get_mut(self.len..end) else {
+      return Err(fmt::Error);
+    };
+    if dst.len() == s.len() {
+      dst.copy_from_slice(s.as_bytes());
+    }
+    self.len = end;
+    Ok(())
+  }
+}
 
 no_panic_shim! {
   /// Shim over `Header::try_parse`, `Header::response_for`, and `Header::write_into`.
@@ -114,10 +137,119 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over `NameRef` parsing, compression traversal, RFC 4034 §6.1 canonical
+  /// ordering, subdomain hierarchy, wire expansion, and RFC 1035 §5.1 presentation.
+  fn shim_name_parse_and_compare(
+    msg_a: &[u8],
+    off_a: usize,
+    msg_b: &[u8],
+    off_b: usize,
+    wire_out: &mut [u8],
+    pres_out: &mut [u8],
+  ) -> usize {
+    let mut acc = 0usize;
+    if let Ok((na, consumed)) = NameRef::try_parse(msg_a, off_a) {
+      acc = acc.wrapping_add(consumed);
+      acc = acc.wrapping_add(na.validate().unwrap_or(0));
+      acc = acc.wrapping_add(na.as_uncompressed_wire().map_or(0, <[u8]>::len));
+      acc = acc.wrapping_add(na.write_wire_into(wire_out, NameCase::Lowercase).unwrap_or(0));
+      let mut fmt_buf = FixedFmt { buf: pres_out, len: 0 };
+      if na.write_presentation(&mut fmt_buf).is_ok() {
+        acc = acc.wrapping_add(fmt_buf.len);
+      }
+      if let Ok((nb, _)) = NameRef::try_parse_uncompressed(msg_b, off_b) {
+        acc = acc.wrapping_add(usize::from(na.eq_ignore_ascii_case(&nb).unwrap_or(false)));
+        acc = acc.wrapping_add(usize::from(na.cmp_canonical(&nb).is_ok()));
+        acc = acc.wrapping_add(usize::from(na.is_subdomain_of(&nb).unwrap_or(false)));
+        acc = acc.wrapping_add(usize::from(na.is_strict_subdomain_of(&nb).unwrap_or(false)));
+        acc = acc.wrapping_add(usize::from(na.is_immediate_parent_of(&nb).unwrap_or(false)));
+      }
+    }
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over single-pass `MessageView::try_parse` and all four section iterators
+  /// plus O(1) `opt_record`.
+  fn shim_message_view_parse(input: &[u8]) -> usize {
+    let Ok(view) = MessageView::try_parse(input) else {
+      return 0;
+    };
+    let mut acc = view.as_bytes().len().wrapping_add(view.trailing_bytes().len());
+    for q in view.questions() {
+      acc = acc
+        .wrapping_add(usize::from(q.qtype().to_u16()))
+        .wrapping_add(usize::from(q.raw_qclass()))
+        .wrapping_add(q.qname().validate().unwrap_or(0));
+    }
+    for rr in view.answers().chain(view.authority()).chain(view.additional()) {
+      acc = acc
+        .wrapping_add(usize::from(rr.rtype().to_u16()))
+        .wrapping_add(rr.rdata().len())
+        .wrapping_add(rr.name().validate().unwrap_or(0));
+    }
+    if let Ok(Some(opt)) = view.opt_record() {
+      acc = acc.wrapping_add(opt.rdata().len());
+    }
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over bare `no_alloc` `MessageBuilder` with `&str`, `RawLabels`, `NameRef`,
+  /// byte-verified compression, checkpoint/restore, and atomic rollback.
+  fn shim_message_builder_roundtrip(
+    out: &mut [u8],
+    qname: &str,
+    raw_label: &[u8],
+    rdata: &[u8],
+    mode: CompressionMode,
+    case: NameCase,
+  ) -> usize {
+    let Ok(mut b) = MessageBuilder::<16>::try_new(out, Header::query(0x1234)) else {
+      return 0;
+    };
+    b.set_compression_mode(mode);
+    b.set_name_case(case);
+    let _ = b.push_question(qname, ResourceType::Https, DnsClass::In);
+    let mut cp = b.checkpoint();
+    let _ = cp.push_record_raw_bytes(
+      RecordSection::Answer,
+      &RawLabels::new([raw_label]),
+      ResourceType::A,
+      DnsClass::In.to_u16(),
+      60,
+      rdata,
+    );
+    cp.rollback();
+    let _ = b.try_with_checkpoint(|tx| {
+      tx.push_record_raw_bytes(
+        RecordSection::Answer,
+        qname,
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        rdata,
+      )
+    });
+    let _ = b.push_record_raw_bytes(
+      RecordSection::Additional,
+      "",
+      ResourceType::Opt,
+      1232,
+      0x0000_8000,
+      rdata,
+    );
+    b.finish().unwrap_or(0)
+  }
+}
+
 #[test]
-fn core_primitives_are_panic_free() {
+fn wire_primitives_names_messages_and_builder_are_panic_free() {
   let wire = Header::query(0x1234).with_question_count(1).to_bytes();
-  let mut out = [0u8; 32];
+  let mut out = [0u8; 256];
   assert_eq!(
     shim_header_roundtrip(black_box(wire.as_slice()), black_box(out.as_mut_slice())),
     12
@@ -172,6 +304,33 @@ fn core_primitives_are_panic_free() {
       black_box(scratch.as_mut_slice())
     ) > 0
   );
+
+  let comp_msg = b"\x03com\x00\x07Example\xC0\x00";
+  let plain_msg = b"\x07example\x03com\x00";
+  let mut wire_out = [0u8; 255];
+  let mut pres_out = [0u8; 512];
+  assert!(
+    shim_name_parse_and_compare(
+      black_box(comp_msg.as_slice()),
+      black_box(5),
+      black_box(plain_msg.as_slice()),
+      black_box(0),
+      black_box(wire_out.as_mut_slice()),
+      black_box(pres_out.as_mut_slice()),
+    ) > 0
+  );
+
+  let built_len = black_box(shim_message_builder_roundtrip(
+    black_box(out.as_mut_slice()),
+    black_box("Example\\.1.COM."),
+    black_box(b"host"),
+    black_box(&[192, 0, 2, 1]),
+    black_box(CompressionMode::Unicast),
+    black_box(NameCase::Preserve),
+  ));
+  assert!(built_len > 12);
+  assert!(shim_message_view_parse(black_box(&out[..built_len])) > 0);
+  assert_eq!(shim_message_view_parse(black_box(&out[..4])), 0);
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

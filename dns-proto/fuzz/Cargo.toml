@@ -1,0 +1,36 @@
+[package]
+name = "dns-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dns-proto = { path = "..", features = ["std"] }
+
+[[bin]]
+name = "parse_message"
+path = "fuzz_targets/parse_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_name"
+path = "fuzz_targets/parse_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip_builder"
+path = "fuzz_targets/roundtrip_builder.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone fuzz workspace excluded from the root workspace.
+[workspace]
