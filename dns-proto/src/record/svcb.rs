@@ -815,13 +815,14 @@ fn is_valid_dohpath_template(template: &str) -> bool {
   has_unprefixed_dns && get_prefix.is_valid_http_path() && post_prefix.is_valid_http_path()
 }
 
-/// Returns `true` for ASCII octets permitted in RFC 6570 §2.1 `literals`,
-/// excluding `#` (`0x23`, fragment delimiter invalid in HTTP `:path`).
+/// Returns `true` for ASCII octets permitted in both RFC 6570 §2.1 literals
+/// and RFC 3986 §3.3/§3.4 HTTP path and query characters, excluding `#`, `[`,
+/// and `]` which RFC 6570 §3.1 copies unescaped.
 #[inline]
 const fn is_rfc6570_ascii_literal(b: u8) -> bool {
   matches!(
     b,
-    0x21 | 0x24 | 0x26 | 0x28..=0x3B | 0x3D | 0x3F..=0x5B | 0x5D | 0x5F | 0x61..=0x7A | 0x7E
+    0x21 | 0x24 | 0x26 | 0x28..=0x3B | 0x3D | 0x3F..=0x5A | 0x5F | 0x61..=0x7A | 0x7E
   )
 }
 
@@ -1710,6 +1711,7 @@ mod tests {
       "/dns-query{?dns,extra}",
       "/dns-query{?dns:4}{&dns}",
       "/dns%20query{?dns*}",
+      "/q%5B1%5D{?dns}",
     ] {
       let n = encode_https_rdata(
         SvcbWrite::new(1, ".".into(), &[SvcParamWrite::DohPath(good)]),
@@ -1730,6 +1732,9 @@ mod tests {
       "/{/dns}",
       "/dns-query{?dns:1}",
       "/dns-query{?dns:128}",
+      "/q[1]{?dns}",
+      "/q?a=[1]{&dns}",
+      "/q]{?dns}",
       "https://example.com/dns-query{?dns}",
       "//example.com/dns-query{?dns}",
       "dns-query{?dns}",
