@@ -14,6 +14,7 @@ use crate::{
   },
   header::Header,
   name::{NameCase, NameRef, collect_presentation_labels},
+  rcode::ResponseCode,
   record::{RdataWrite, encode_rdata_write},
   rtype::{CompressionProfile, ResourceType},
   swar,
@@ -451,12 +452,16 @@ struct SectionCounts {
   additional: u16,
 }
 
-/// Tracks whether a `TSIG` record has been appended and its numeric error code
-/// for direction validation against the final `QR` bit in [`MessageBuilder::finish`].
+/// Tracks whether a `TSIG` record has been appended along with its numeric
+/// error code and `Other Data` presence for direction validation against the
+/// final `QR` bit in [`MessageBuilder::finish`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum TsigState {
   None,
-  Present { error_code: u16 },
+  Present {
+    error_code: u16,
+    other_data_nonempty: bool,
+  },
 }
 
 impl TsigState {
@@ -1143,11 +1148,16 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       if section != RecordSection::Additional || raw_rclass != DnsClass::Any.to_u16() || ttl != 0 {
         return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
       }
-      let error_code = match rdata {
-        RdataWrite::Tsig(t) => t.error_code(),
-        _ => 0,
+      self.tsig = match rdata {
+        RdataWrite::Tsig(t) => TsigState::Present {
+          error_code: t.error_code(),
+          other_data_nonempty: t.has_other_data(),
+        },
+        _ => TsigState::Present {
+          error_code: 0,
+          other_data_nonempty: false,
+        },
       };
-      self.tsig = TsigState::Present { error_code };
     }
     self.write_name(name, true)?;
     self.write_rr_fixed_header(rtype, raw_rclass, ttl, 0)?;
@@ -1280,7 +1290,10 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
         {
           return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
         }
-        self.tsig = TsigState::Present { error_code: 0 };
+        self.tsig = TsigState::Present {
+          error_code: 0,
+          other_data_nonempty: false,
+        };
       }
       self.write_name(name, true)?;
     }
@@ -1299,11 +1312,17 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   /// reconciled into the header before writing, while preserving caller edits
   /// to transaction ID and flags.
   pub fn finish(mut self) -> Result<usize, EncodeError> {
-    if let TsigState::Present { error_code } = self.tsig
-      && error_code != 0
-      && !self.header.flags().is_response()
+    if let TsigState::Present {
+      error_code,
+      other_data_nonempty,
+    } = self.tsig
     {
-      return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+      let is_response = self.header.flags().is_response();
+      if (!is_response && error_code != 0)
+        || (is_response && other_data_nonempty && error_code != ResponseCode::BadTime.to_u16())
+      {
+        return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+      }
     }
     if self.cursor > self.out.len() {
       return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(

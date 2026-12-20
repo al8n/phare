@@ -896,6 +896,12 @@ impl<'a> TsigWrite<'a> {
   pub(crate) const fn error_code(&self) -> u16 {
     self.error.to_u16()
   }
+
+  /// Returns `true` when `other_data` is non-empty.
+  #[inline]
+  pub(crate) const fn has_other_data(&self) -> bool {
+    !self.other_data.is_empty()
+  }
 }
 
 /// Validates and encodes a [`TsigWrite`] into `builder` with uncompressed
@@ -1335,7 +1341,7 @@ mod tests {
       &[0x00, 0x00, 0x67, 0x63, 0x00, 0x01]
     );
 
-    // Requests (`QR = 0`) cannot carry a non-zero TSIG Error (RFC 8945 §4.2).
+    // Requests (QR bit clear) cannot carry a non-zero TSIG Error (RFC 8945 §4.2).
     let mut out3 = [0u8; 256];
     let mut b3 = MessageBuilder::<8>::try_new(&mut out3, Header::query(0x9999)).unwrap();
     b3.push_record(
@@ -1360,7 +1366,7 @@ mod tests {
       Err(EncodeError::InvalidRdata(ResourceType::Tsig))
     );
 
-    // Setting `QR = 1` via `header_mut()` before `finish()` allows non-zero TSIG Error.
+    // Setting the QR bit via `header_mut()` before `finish()` allows non-zero TSIG Error.
     let mut out4 = [0u8; 256];
     let mut b4 = MessageBuilder::<8>::try_new(&mut out4, Header::query(0x9999)).unwrap();
     b4.push_record(
@@ -1397,5 +1403,185 @@ mod tests {
     let lossless = Tsig::try_parse(&raw_bt_empty[..17], 0, 17).unwrap();
     assert_eq!(lossless.error(), ResponseCode::BadTime);
     assert!(lossless.other_data().is_empty());
+
+    // Responses cannot carry non-empty Other Data unless Error is BADTIME (18).
+    for err in [
+      ResponseCode::NoError,
+      ResponseCode::Unknown(0),
+      ResponseCode::BAD_SIG,
+    ] {
+      let mut resp_out = [0u8; 256];
+      let mut rb =
+        MessageBuilder::<8>::try_new(&mut resp_out, Header::response_for(&Header::query(0x9999)))
+          .unwrap();
+      rb.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(TsigWrite::new(
+          "hmac-sha256.".into(),
+          1_700_000_000,
+          300,
+          &[0xAA, 0xBB],
+          0x9999,
+          err,
+          &[1],
+        )),
+      )
+      .unwrap();
+      assert_eq!(
+        rb.finish(),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+    }
+
+    // Requests with error 0 (NoError or Unknown(0)) preserve non-empty Other Data
+    // when QR stays clear, but fail finish() if QR is later flipped to response.
+    for err in [ResponseCode::NoError, ResponseCode::Unknown(0)] {
+      let mut req_out = [0u8; 256];
+      let mut qb = MessageBuilder::<8>::try_new(&mut req_out, Header::query(0x7777)).unwrap();
+      qb.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(TsigWrite::new(
+          "hmac-sha256.".into(),
+          1_700_000_000,
+          300,
+          &[0xAA, 0xBB],
+          0x7777,
+          err,
+          &[1],
+        )),
+      )
+      .unwrap();
+      let nq = qb.finish().unwrap();
+      let vq = MessageView::try_parse(&req_out[..nq]).unwrap();
+      let Rdata::Tsig(parsed_req) = vq.additional().next().unwrap().rdata_view().unwrap() else {
+        panic!("expected TSIG");
+      };
+      assert_eq!(parsed_req.other_data(), &[1]);
+
+      let mut flip_out = [0u8; 256];
+      let mut fb = MessageBuilder::<8>::try_new(&mut flip_out, Header::query(0x7777)).unwrap();
+      fb.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(TsigWrite::new(
+          "hmac-sha256.".into(),
+          1_700_000_000,
+          300,
+          &[0xAA, 0xBB],
+          0x7777,
+          err,
+          &[1],
+        )),
+      )
+      .unwrap();
+      fb.header_mut().flags_mut().set_response(true);
+      assert_eq!(
+        fb.finish(),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+    }
+
+    // Response mutated to request after insertion permits error 0 with Other Data.
+    let mut flip_back = [0u8; 256];
+    let mut bb =
+      MessageBuilder::<8>::try_new(&mut flip_back, Header::response_for(&Header::query(0x7778)))
+        .unwrap();
+    bb.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(TsigWrite::new(
+        "hmac-sha256.".into(),
+        1_700_000_000,
+        300,
+        &[0xAA, 0xBB],
+        0x7778,
+        ResponseCode::NoError,
+        &[1],
+      )),
+    )
+    .unwrap();
+    bb.header_mut().flags_mut().set_response(false);
+    assert!(bb.finish().is_ok());
+
+    // Checkpoint rollback clears TsigState including other_data_nonempty.
+    let mut cp_out = [0u8; 256];
+    let mut cb =
+      MessageBuilder::<8>::try_new(&mut cp_out, Header::response_for(&Header::query(0x7779)))
+        .unwrap();
+    {
+      let mut guard = cb.checkpoint();
+      guard
+        .push_record(
+          RecordSection::Additional,
+          "key.example.",
+          ResourceType::Tsig,
+          DnsClass::Any,
+          0,
+          &RdataWrite::Tsig(TsigWrite::new(
+            "hmac-sha256.".into(),
+            1_700_000_000,
+            300,
+            &[0xAA, 0xBB],
+            0x7779,
+            ResponseCode::NoError,
+            &[1],
+          )),
+        )
+        .unwrap();
+      guard.rollback();
+    }
+    cb.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(TsigWrite::new(
+        "hmac-sha256.".into(),
+        1_700_000_000,
+        300,
+        &[0xAA, 0xBB],
+        0x7779,
+        ResponseCode::NoError,
+        &[],
+      )),
+    )
+    .unwrap();
+    assert!(cb.finish().is_ok());
+
+    // Explicit raw-byte TSIG response escape hatch remains unrestricted.
+    let mut raw_out = [0u8; 256];
+    let mut raw_b =
+      MessageBuilder::<8>::try_new(&mut raw_out, Header::response_for(&Header::query(0x777A)))
+        .unwrap();
+    let raw_tsig_noerr_other: [u8; 18] = [
+      0x00, 0x00, 0x00, 0x67, 0x63, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x77, 0x7A, 0x00, 0x00,
+      0x00, 0x01, 0x01,
+    ];
+    raw_b
+      .push_record_raw_bytes(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any.to_u16(),
+        0,
+        &raw_tsig_noerr_other,
+      )
+      .unwrap();
+    assert!(raw_b.finish().is_ok());
   }
 }
