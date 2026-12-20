@@ -609,16 +609,16 @@ fn validate_svc_params_wire(raw: &[u8]) -> Result<(), ParseError> {
         }
       }
       SVC_PARAM_DOHPATH => {
-        if val.is_empty() {
-          return Err(ParseError::MalformedSvcParam(SvcParamErrorDetail::new(
-            key,
-            SvcParamErrorReason::InvalidValue,
-          )));
-        }
-        if core::str::from_utf8(val).is_err() {
+        let Ok(template) = core::str::from_utf8(val) else {
           return Err(ParseError::MalformedSvcParam(SvcParamErrorDetail::new(
             key,
             SvcParamErrorReason::InvalidUtf8,
+          )));
+        };
+        if !is_valid_dohpath_template(template) {
+          return Err(ParseError::MalformedSvcParam(SvcParamErrorDetail::new(
+            key,
+            SvcParamErrorReason::InvalidValue,
           )));
         }
       }
@@ -669,6 +669,195 @@ fn validate_svc_params_wire(raw: &[u8]) -> Result<(), ParseError> {
   }
 
   Ok(())
+}
+
+/// Validates an RFC 9461 §5 `dohpath` relative URI Template (RFC 6570) without
+/// heap allocation.
+///
+/// Requires a relative HTTP `:path`-compatible form (starting with `'/'` and
+/// not `"//"`, or starting with `"{/"`), valid RFC 6570 literals and
+/// expressions (with no `#` fragment), and at least one `"dns"` variable.
+fn is_valid_dohpath_template(template: &str) -> bool {
+  let bytes = template.as_bytes();
+  let Some(&first) = bytes.first() else {
+    return false;
+  };
+  let starts_relative_path = if first == b'/' {
+    bytes.get(1) != Some(&b'/')
+  } else {
+    bytes.starts_with(b"{/")
+  };
+  if !starts_relative_path {
+    return false;
+  }
+
+  let mut i = 0usize;
+  let mut has_dns_var = false;
+  while let Some(&b) = bytes.get(i) {
+    if b == b'{' {
+      let expr_start = i.saturating_add(1);
+      let mut j = expr_start;
+      while let Some(&c) = bytes.get(j) {
+        if c == b'}' {
+          break;
+        }
+        j = j.saturating_add(1);
+      }
+      if bytes.get(j) != Some(&b'}') {
+        return false;
+      }
+      let expr = bytes.get(expr_start..j).unwrap_or(&[]);
+      let Some(expr_has_dns) = validate_uri_template_expr(expr) else {
+        return false;
+      };
+      has_dns_var |= expr_has_dns;
+      i = j.saturating_add(1);
+    } else if b == b'}' {
+      return false;
+    } else if b == b'%' {
+      let Some(&h1) = bytes.get(i.saturating_add(1)) else {
+        return false;
+      };
+      let Some(&h2) = bytes.get(i.saturating_add(2)) else {
+        return false;
+      };
+      if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+        return false;
+      }
+      i = i.saturating_add(3);
+    } else if b < 0x80 {
+      if !is_rfc6570_ascii_literal(b) {
+        return false;
+      }
+      i = i.saturating_add(1);
+    } else {
+      let Some(ch) = template.get(i..).and_then(|s| s.chars().next()) else {
+        return false;
+      };
+      if !is_rfc6570_unicode_literal(ch) {
+        return false;
+      }
+      i = i.saturating_add(ch.len_utf8());
+    }
+  }
+  has_dns_var
+}
+
+/// Returns `true` for ASCII octets permitted in RFC 6570 §2.1 `literals`,
+/// excluding `#` (`0x23`, fragment delimiter invalid in HTTP `:path`).
+#[inline]
+const fn is_rfc6570_ascii_literal(b: u8) -> bool {
+  matches!(
+    b,
+    0x21 | 0x24 | 0x26 | 0x28..=0x3B | 0x3D | 0x3F..=0x5B | 0x5D | 0x5F | 0x61..=0x7A | 0x7E
+  )
+}
+
+/// Returns `true` for non-ASCII Unicode scalars in RFC 6570 §1.5 `ucschar / iprivate`.
+#[inline]
+const fn is_rfc6570_unicode_literal(ch: char) -> bool {
+  let u = ch as u32;
+  matches!(
+    u,
+    0x00A0..=0xD7FF
+      | 0xF900..=0xFDCF
+      | 0xFDF0..=0xFFEF
+      | 0x10000..=0x1FFFD
+      | 0x20000..=0x2FFFD
+      | 0x30000..=0x3FFFD
+      | 0x40000..=0x4FFFD
+      | 0x50000..=0x5FFFD
+      | 0x60000..=0x6FFFD
+      | 0x70000..=0x7FFFD
+      | 0x80000..=0x8FFFD
+      | 0x90000..=0x9FFFD
+      | 0xA0000..=0xAFFFD
+      | 0xB0000..=0xBFFFD
+      | 0xC0000..=0xCFFFD
+      | 0xD0000..=0xDFFFD
+      | 0xE1000..=0xEFFFD
+      | 0xE000..=0xF8FF
+      | 0xF0000..=0xFFFFD
+      | 0x100000..=0x10FFFD
+  )
+}
+
+/// Validates an RFC 6570 §2.2 expression body (without braces), returning
+/// `Some(has_dns_var)` when valid or `None` when malformed.
+fn validate_uri_template_expr(expr: &[u8]) -> Option<bool> {
+  let (&first, after_first) = expr.split_first()?;
+  let varlist = match first {
+    b'+' | b'.' | b'/' | b';' | b'?' | b'&' => after_first,
+    b'#' | b'=' | b',' | b'!' | b'@' | b'|' => return None,
+    _ => expr,
+  };
+  if varlist.is_empty() {
+    return None;
+  }
+  let mut has_dns = false;
+  for spec in varlist.split(|&b| b == b',') {
+    if spec.is_empty() {
+      return None;
+    }
+    let varname = if let Some(prefix) = spec.strip_suffix(b"*") {
+      prefix
+    } else if let Some(colon_pos) = spec.iter().position(|&b| b == b':') {
+      let name = spec.get(..colon_pos)?;
+      let digits = spec.get(colon_pos.saturating_add(1)..)?;
+      if digits.is_empty() || digits.len() > 4 {
+        return None;
+      }
+      if !matches!(digits.first(), Some(b'1'..=b'9')) || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+      }
+      name
+    } else {
+      spec
+    };
+    if !is_valid_uri_template_varname(varname) {
+      return None;
+    }
+    if varname == b"dns" {
+      has_dns = true;
+    }
+  }
+  Some(has_dns)
+}
+
+/// Validates an RFC 6570 §2.3 `varname = varchar *( ["."] varchar )`.
+fn is_valid_uri_template_varname(name: &[u8]) -> bool {
+  if name.is_empty() || name.first() == Some(&b'.') || name.last() == Some(&b'.') {
+    return false;
+  }
+  let mut i = 0usize;
+  let mut prev_dot = false;
+  while let Some(&b) = name.get(i) {
+    if b == b'.' {
+      if prev_dot {
+        return false;
+      }
+      prev_dot = true;
+      i = i.saturating_add(1);
+    } else if b == b'%' {
+      let Some(&h1) = name.get(i.saturating_add(1)) else {
+        return false;
+      };
+      let Some(&h2) = name.get(i.saturating_add(2)) else {
+        return false;
+      };
+      if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+        return false;
+      }
+      prev_dot = false;
+      i = i.saturating_add(3);
+    } else if b.is_ascii_alphanumeric() || b == b'_' {
+      prev_dot = false;
+      i = i.saturating_add(1);
+    } else {
+      return false;
+    }
+  }
+  true
 }
 
 /// Zero-allocation `SvcParam` input for [`SvcbWrite`].
@@ -1024,7 +1213,7 @@ pub(crate) fn encode_svcb_write<const COMP_N: usize>(
         }
       }
       SvcParamWrite::DohPath(template) => {
-        if template.is_empty() {
+        if !is_valid_dohpath_template(template) {
           return Err(EncodeError::InvalidSvcParam(SvcParamErrorDetail::new(
             key,
             SvcParamErrorReason::InvalidValue,
@@ -1422,5 +1611,77 @@ mod tests {
       panic!("expected Https");
     };
     assert!(https.target().as_uncompressed_wire().is_some());
+  }
+
+  #[test]
+  fn dohpath_template_validation_on_parse_and_encode() {
+    // Malformed `/{` (000100000700022f7b) rejected on wire parse.
+    let bad_unterminated: [u8; 9] = [0x00, 0x01, 0x00, 0x00, 0x07, 0x00, 0x02, 0x2F, 0x7B];
+    assert!(matches!(
+      Svcb::try_parse(&bad_unterminated, 0, bad_unterminated.len()),
+      Err(ParseError::MalformedSvcParam(d))
+        if d.key() == SVC_PARAM_DOHPATH && d.reason() == SvcParamErrorReason::InvalidValue
+    ));
+
+    // Valid relative templates containing `dns` variable succeed on encode + parse.
+    let mut enc = [0u8; 128];
+    for good in [
+      "/dns-query{?dns}",
+      "{/dns}",
+      "/dns-query{?dns,extra}",
+      "/dns-query{?dns:128}",
+      "/dns%20query{?dns*}",
+    ] {
+      let n = encode_https_rdata(
+        SvcbWrite::new(1, ".".into(), &[SvcParamWrite::DohPath(good)]),
+        &mut enc,
+      );
+      let parsed = Svcb::try_parse(&enc[..n], 0, n).unwrap();
+      assert_eq!(parsed.params().next(), Some(SvcParam::DohPath(good)));
+    }
+
+    // Invalid templates rejected on encode and parse.
+    let mut out = [0u8; 128];
+    for bad in [
+      "",
+      "/{",
+      "/dns-query",
+      "https://example.com/dns-query{?dns}",
+      "//example.com/dns-query{?dns}",
+      "dns-query{?dns}",
+      "/dns-query#frag{?dns}",
+      "/dns-query{#dns}",
+      "/dns-query%ZZ{?dns}",
+      "/dns-query{?dns:0}",
+      "/dns-query{?dns,}",
+      "/dns-query}{?dns}",
+    ] {
+      let mut b = MessageBuilder::<8>::try_new(&mut out, Header::query(1)).unwrap();
+      assert!(
+        matches!(
+          b.push_record(
+            RecordSection::Answer,
+            ".",
+            ResourceType::Https,
+            DnsClass::In,
+            60,
+            &RdataWrite::Https(SvcbWrite::new(
+              1,
+              ".".into(),
+              &[SvcParamWrite::DohPath(bad)],
+            )),
+          ),
+          Err(EncodeError::InvalidSvcParam(d))
+            if d.key() == SVC_PARAM_DOHPATH && d.reason() == SvcParamErrorReason::InvalidValue
+        ),
+        "expected dohpath rejection for {bad:?}"
+      );
+    }
+
+    // AliasMode still ignores malformed dohpath on receive (RFC 9460 §2.4.2).
+    let alias_bad: [u8; 9] = [0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x02, 0x2F, 0x7B];
+    let alias = Svcb::try_parse(&alias_bad, 0, alias_bad.len()).unwrap();
+    assert!(alias.is_alias_mode());
+    assert!(alias.params().next().is_none());
   }
 }

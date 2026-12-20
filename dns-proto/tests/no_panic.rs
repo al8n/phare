@@ -842,7 +842,7 @@ fn wire_primitives_names_messages_and_builder_are_panic_free() {
       black_box(svcb_out2.as_mut_slice()),
       black_box(b"h3"),
       black_box(&[1, 2, 3, 4]),
-      black_box("/dns-query"),
+      black_box("/dns-query{?dns}"),
       black_box(667),
       black_box(b"v"),
     ) > svcb_len

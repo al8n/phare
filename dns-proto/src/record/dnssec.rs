@@ -1144,4 +1144,125 @@ mod tests {
       ParseError::UnexpectedCompression(18)
     );
   }
+
+  #[test]
+  fn tsig_builder_enforces_rfc8945_placement_and_rollback() {
+    use crate::OptWrite;
+    let tsig = TsigWrite::new(
+      "hmac-sha256.".into(),
+      1_700_000_000,
+      300,
+      &[0xAA, 0xBB],
+      0x1234,
+      ResponseCode::NoError,
+      &[],
+    );
+    let mut out = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut out, Header::query(0x1234)).unwrap();
+
+    // Non-Additional section rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(tsig),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+    );
+    // Non-ANY class rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::In,
+        0,
+        &RdataWrite::Tsig(tsig),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+    );
+    // Non-zero TTL rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        60,
+        &RdataWrite::Tsig(tsig),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+    );
+
+    // Valid TSIG inside a checkpoint blocks subsequent appends, and rollback restores state.
+    {
+      let mut cp = b.checkpoint();
+      cp.push_record(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(tsig),
+      )
+      .unwrap();
+      // Subsequent OPT, TSIG, typed record, and raw record all rejected.
+      assert_eq!(
+        cp.push_opt_additional(&OptWrite::new(1232, &[])),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+      assert_eq!(
+        cp.push_record(
+          RecordSection::Additional,
+          "key2.example.",
+          ResourceType::Tsig,
+          DnsClass::Any,
+          0,
+          &RdataWrite::Tsig(tsig),
+        ),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+      assert_eq!(
+        cp.push_record(
+          RecordSection::Additional,
+          "a.example.",
+          ResourceType::A,
+          DnsClass::In,
+          60,
+          &RdataWrite::A(core::net::Ipv4Addr::LOCALHOST),
+        ),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+      assert_eq!(
+        cp.push_record_raw_bytes(
+          RecordSection::Additional,
+          "raw.example.",
+          ResourceType::Txt,
+          DnsClass::In.to_u16(),
+          60,
+          b"\x01x",
+        ),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+      cp.rollback();
+    }
+
+    // After rollback, OPT followed by final TSIG succeeds cleanly.
+    b.push_opt_additional(&OptWrite::new(1232, &[])).unwrap();
+    b.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(tsig),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert_eq!(view.additional().count(), 2);
+  }
 }

@@ -32,7 +32,7 @@ impl fmt::Debug for Caa<'_> {
     f.debug_struct("Caa")
       .field("flags", &self.flags)
       .field("is_critical", &self.is_critical())
-      .field("tag", &self.tag)
+      .field("tag_len", &self.tag.len())
       .field("value_len", &self.value.len())
       .finish()
   }
@@ -498,7 +498,10 @@ mod tests {
     assert!(caa.is_critical());
     assert_eq!(caa.tag(), "issue");
     assert_eq!(caa.value(), b"letsencrypt.org");
-    debug_probe::assert_withholds_all(&caa, &v_c1, &["letsencrypt"]);
+    debug_probe::assert_withholds_all(&caa, &v_c1, &["issue", "letsencrypt"]);
+    let secret_tag = b"\x00\x06SECRET";
+    let secret_caa = Caa::try_parse(secret_tag).unwrap();
+    debug_probe::assert_withholds_all(&secret_caa, secret_tag, &["SECRET"]);
 
     // Reserved flag bits ignored on read.
     let mut with_reserved = v_c1;

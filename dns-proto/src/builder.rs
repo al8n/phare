@@ -462,6 +462,7 @@ struct BuilderSnapshot {
   compression_mode: CompressionMode,
   compression_used: usize,
   has_opt: bool,
+  has_tsig: bool,
 }
 
 /// Borrow-checked atomic rollback scope for a [`MessageBuilder`].
@@ -491,6 +492,7 @@ impl<const COMP_N: usize> fmt::Debug for BuilderCheckpoint<'_, '_, COMP_N> {
       .field("snapshot_compression_mode", &self.snapshot.compression_mode)
       .field("snapshot_compression_used", &self.snapshot.compression_used)
       .field("snapshot_has_opt", &self.snapshot.has_opt)
+      .field("snapshot_has_tsig", &self.snapshot.has_tsig)
       .field("committed", &self.committed)
       .finish()
   }
@@ -810,6 +812,7 @@ pub struct MessageBuilder<'a, const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
   compression_mode: CompressionMode,
   compression: CompressionTable<COMP_N>,
   has_opt: bool,
+  has_tsig: bool,
 }
 
 impl<const COMP_N: usize> fmt::Debug for MessageBuilder<'_, COMP_N> {
@@ -823,6 +826,7 @@ impl<const COMP_N: usize> fmt::Debug for MessageBuilder<'_, COMP_N> {
       .field("compression_mode", &self.compression_mode)
       .field("compression_used", &self.compression.len())
       .field("has_opt", &self.has_opt)
+      .field("has_tsig", &self.has_tsig)
       .finish()
   }
 }
@@ -860,6 +864,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       compression_mode: CompressionMode::Unicast,
       compression: CompressionTable::new(),
       has_opt: false,
+      has_tsig: false,
     })
   }
 
@@ -959,6 +964,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       compression_mode: self.compression_mode,
       compression_used: self.compression.used,
       has_opt: self.has_opt,
+      has_tsig: self.has_tsig,
     }
   }
 
@@ -972,6 +978,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     self.compression_mode = cp.compression_mode;
     self.compression.used = cp.compression_used;
     self.has_opt = cp.has_opt;
+    self.has_tsig = cp.has_tsig;
   }
 
   /// Starts a borrow-checked atomic rollback scope over this builder.
@@ -1103,6 +1110,9 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     let rtype = ResourceType::from_u16(rtype.to_u16());
     let target_section = section.as_section();
     self.advance_section(target_section)?;
+    if self.has_tsig {
+      return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+    }
     if rtype == ResourceType::Opt {
       return Err(EncodeError::InvalidRdata(ResourceType::Opt));
     }
@@ -1113,6 +1123,12 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     }
     if rdata.requires_in_class() && MdnsClass::from_raw(raw_rclass).class() != DnsClass::In {
       return Err(EncodeError::InvalidRdata(rtype));
+    }
+    if rtype == ResourceType::Tsig {
+      if section != RecordSection::Additional || raw_rclass != DnsClass::Any.to_u16() || ttl != 0 {
+        return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+      }
+      self.has_tsig = true;
     }
     self.write_name(name, true)?;
     self.write_rr_fixed_header(rtype, raw_rclass, ttl, 0)?;
@@ -1142,6 +1158,9 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
 
   fn push_opt_additional_inner(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
     self.advance_section(Section::Additional)?;
+    if self.has_tsig {
+      return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+    }
     if self.has_opt {
       return Err(EncodeError::DuplicateOpt);
     }
@@ -1218,6 +1237,9 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     let rtype = ResourceType::from_u16(rtype.to_u16());
     let target_section = section.as_section();
     self.advance_section(target_section)?;
+    if self.has_tsig {
+      return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+    }
     if rtype == ResourceType::Opt {
       if section != RecordSection::Additional {
         return Err(EncodeError::InvalidRdata(ResourceType::Opt));
@@ -1234,6 +1256,13 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       self.has_opt = true;
       self.write_u8(0)?;
     } else {
+      if rtype == ResourceType::Tsig {
+        if section != RecordSection::Additional || raw_rclass != DnsClass::Any.to_u16() || ttl != 0
+        {
+          return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+        }
+        self.has_tsig = true;
+      }
       self.write_name(name, true)?;
     }
     #[allow(clippy::cast_possible_truncation)]
