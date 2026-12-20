@@ -786,8 +786,16 @@ impl<'a> Tsig<'a> {
         rdata_len,
       )));
     }
-    // RFC 8945 §4.2 / §5.2.3: BADTIME (18) MUST carry a 6-byte server timestamp in Other Data.
-    if error.to_u16() == ResponseCode::BadTime.to_u16() && other_data.len() != 6 {
+    // RFC 8945 §4.2 / §5.2.3: BADTIME (18) requires 6-byte Other Data, and any
+    // other non-zero TSIG Error is invalid in requests and requires empty Other Data
+    // in responses (so non-empty Other Data with non-zero, non-BADTIME Error is
+    // invalid in both directions).
+    let error_code = error.to_u16();
+    if error_code == ResponseCode::BadTime.to_u16() {
+      if other_data.len() != 6 {
+        return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+      }
+    } else if error_code != 0 && !other_data.is_empty() {
       return Err(ParseError::MalformedRdata(ResourceType::Tsig));
     }
 
@@ -936,8 +944,13 @@ pub(crate) fn encode_tsig_write<const COMP_N: usize>(
     return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
   }
   let error_code = tsig.error.to_u16();
-  // RFC 8945 §5.2.3: BADTIME (18) MUST carry a 6-byte (48-bit) server timestamp in Other Data.
-  if error_code == ResponseCode::BadTime.to_u16() && tsig.other_data.len() != 6 {
+  // RFC 8945 §4.2 / §5.2.3: BADTIME (18) requires 6-byte Other Data; any other
+  // non-zero Error with non-empty Other Data is invalid in both requests and responses.
+  if error_code == ResponseCode::BadTime.to_u16() {
+    if tsig.other_data.len() != 6 {
+      return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+    }
+  } else if error_code != 0 && !tsig.other_data.is_empty() {
     return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
   }
   let Ok(mac_len) = u16::try_from(tsig.mac.len()) else {
@@ -1743,11 +1756,10 @@ mod tests {
     }
 
     // Responses cannot carry non-empty Other Data unless Error is BADTIME (18).
-    for err in [
-      ResponseCode::NoError,
-      ResponseCode::Unknown(0),
-      ResponseCode::BAD_SIG,
-    ] {
+    // Error 0 with non-empty Other Data is valid in requests, so push_record succeeds
+    // and finish() rejects on response; non-zero non-BADTIME errors with non-empty
+    // Other Data are invalid in both directions and rejected immediately at push time.
+    for err in [ResponseCode::NoError, ResponseCode::Unknown(0)] {
       let mut resp_out = [0u8; 256];
       let mut rb =
         MessageBuilder::<8>::try_new(&mut resp_out, Header::response_for(&Header::query(0x9999)))
@@ -1774,6 +1786,75 @@ mod tests {
         Err(EncodeError::InvalidRdata(ResourceType::Tsig))
       );
     }
+    for err in [ResponseCode::BAD_SIG, ResponseCode::Unknown(16)] {
+      let mut resp_out = [0u8; 256];
+      let mut rb =
+        MessageBuilder::<8>::try_new(&mut resp_out, Header::response_for(&Header::query(0x9999)))
+          .unwrap();
+      assert_eq!(
+        rb.push_record(
+          RecordSection::Additional,
+          "key.example.",
+          ResourceType::Tsig,
+          DnsClass::Any,
+          0,
+          &RdataWrite::Tsig(TsigWrite::new(
+            "hmac-sha256.".into(),
+            1_700_000_000,
+            300,
+            &[0xAA, 0xBB],
+            0x9999,
+            err,
+            &[1],
+          )),
+        ),
+        Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+      );
+    }
+
+    // Standalone RecordRef and Tsig::try_parse reject V-D3 modified to Error 16 with
+    // Other Len 1 (invalid in both request and response directions) while preserving raw
+    // rdata() and continuing to accept standalone Error 0 with non-empty Other Data.
+    let mut vd3_bad_other = [0u8; 34];
+    vd3_bad_other[..33].copy_from_slice(&vd3_valid);
+    vd3_bad_other[32] = 0x01; // other_len = 1
+    vd3_bad_other[33] = 0x42; // 1 byte of Other Data
+    assert_eq!(
+      Tsig::try_parse(&vd3_bad_other, 0, vd3_bad_other.len()).unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    let mut standalone_rr = [0u8; 1 + 10 + 34];
+    standalone_rr[0] = 0x00;
+    standalone_rr[1..3].copy_from_slice(&ResourceType::Tsig.to_u16().to_be_bytes());
+    standalone_rr[3..5].copy_from_slice(&DnsClass::Any.to_u16().to_be_bytes());
+    standalone_rr[5..9].copy_from_slice(&0u32.to_be_bytes());
+    standalone_rr[9..11].copy_from_slice(&34u16.to_be_bytes());
+    standalone_rr[11..45].copy_from_slice(&vd3_bad_other);
+    let (srr, _) = crate::RecordRef::try_parse(&standalone_rr, 0).unwrap();
+    assert_eq!(srr.rdata(), &vd3_bad_other);
+    assert_eq!(
+      srr.rdata_view().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    assert_eq!(
+      srr.write_canonical_rdata_into(crate::CanonicalRdataForm::UNICAST_CANONICAL, &mut canon),
+      Err(crate::CanonicalRdataError::Parse(
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      ))
+    );
+    // Standalone Error 0 with non-empty Other Data (valid in requests) stays accepted.
+    let mut standalone_req_rr = [0u8; 1 + 10 + 18];
+    standalone_req_rr[0] = 0x00;
+    standalone_req_rr[1..3].copy_from_slice(&ResourceType::Tsig.to_u16().to_be_bytes());
+    standalone_req_rr[3..5].copy_from_slice(&DnsClass::Any.to_u16().to_be_bytes());
+    standalone_req_rr[5..9].copy_from_slice(&0u32.to_be_bytes());
+    standalone_req_rr[9..11].copy_from_slice(&18u16.to_be_bytes());
+    standalone_req_rr[11..29].copy_from_slice(&raw_tsig_noerr_other);
+    let (sreq, _) = crate::RecordRef::try_parse(&standalone_req_rr, 0).unwrap();
+    let Rdata::Tsig(parsed_sreq) = sreq.rdata_view().unwrap() else {
+      panic!("expected standalone TSIG");
+    };
+    assert_eq!(parsed_sreq.other_data(), &[1]);
 
     // Requests with error 0 (NoError or Unknown(0)) preserve non-empty Other Data
     // when QR stays clear, but fail finish() if QR is later flipped to response.
