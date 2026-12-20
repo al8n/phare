@@ -109,6 +109,20 @@ impl WireName for NameInput<'_> {
   }
 }
 
+/// Enclosing-message placement and direction context for `TSIG` validation on a
+/// [`RecordRef`].
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum TsigContext {
+  /// Standalone `RecordRef::try_parse` with no enclosing message header/sections.
+  Standalone,
+  /// Message-backed record that is not the unique final Additional `TSIG`.
+  MessageInvalidPlacement,
+  /// Unique final Additional `TSIG` inside a DNS request (`QR` clear).
+  MessageValidRequest,
+  /// Unique final Additional `TSIG` inside a DNS response (`QR` set).
+  MessageValidResponse,
+}
+
 /// Zero-copy view of one resource record in Answer, Authority, or Additional
 /// sections (RFC 1035 §4.1.3).
 ///
@@ -122,6 +136,7 @@ pub struct RecordRef<'a> {
   ttl: u32,
   rdata_start: u16,
   rdlength: u16,
+  tsig_context: TsigContext,
 }
 
 impl fmt::Debug for RecordRef<'_> {
@@ -140,7 +155,7 @@ impl<'a> RecordRef<'a> {
   /// Parses one resource record starting at `offset` in `message`, returning
   /// `(RecordRef, bytes_consumed)`.
   pub fn try_parse(message: &'a [u8], offset: usize) -> Result<(Self, usize), ParseError> {
-    Self::try_parse_with_min_target(message, offset, 0)
+    Self::try_parse_with_min_target(message, offset, 0, TsigContext::Standalone)
   }
 
   /// Parses one resource record inside a full DNS message where compression
@@ -149,14 +164,29 @@ impl<'a> RecordRef<'a> {
     message: &'a [u8],
     offset: usize,
   ) -> Result<(Self, usize), ParseError> {
+    Self::try_parse_in_message_with_tsig_context(
+      message,
+      offset,
+      TsigContext::MessageInvalidPlacement,
+    )
+  }
+
+  /// Parses one resource record inside a full DNS message with explicit `TSIG`
+  /// placement and direction context.
+  pub(crate) fn try_parse_in_message_with_tsig_context(
+    message: &'a [u8],
+    offset: usize,
+    tsig_context: TsigContext,
+  ) -> Result<(Self, usize), ParseError> {
     #[allow(clippy::cast_possible_truncation)]
-    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16)
+    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16, tsig_context)
   }
 
   fn try_parse_with_min_target(
     message: &'a [u8],
     offset: usize,
     min_pointer_target: u16,
+    tsig_context: TsigContext,
   ) -> Result<(Self, usize), ParseError> {
     let (name, name_len) = NameRef::try_parse_with_min_target(message, offset, min_pointer_target)?;
     let fixed_start = offset.saturating_add(name_len);
@@ -197,6 +227,7 @@ impl<'a> RecordRef<'a> {
         ttl,
         rdata_start: rdata_start_u16,
         rdlength,
+        tsig_context,
       },
       consumed,
     ))
@@ -257,6 +288,32 @@ impl<'a> RecordRef<'a> {
   #[inline]
   const fn is_in_class(&self) -> bool {
     matches!(self.mdns_class().class(), DnsClass::In)
+  }
+
+  /// Parses and validates a `TSIG` record's wire fields (`CLASS` `ANY`, zero
+  /// `TTL`, unique final Additional placement when message-backed, uncompressed
+  /// `Algorithm Name`, `BADTIME` 6-byte `Other Data`, and `QR`-dependent
+  /// `Error` / `Other Data` constraints per RFC 8945 §4.2 and §5.1).
+  pub(crate) fn parse_tsig(&self) -> Result<Tsig<'a>, ParseError> {
+    if self.raw_rclass != DnsClass::Any.to_u16() || self.ttl != 0 {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    }
+    let start = usize::from(self.rdata_start);
+    let len = usize::from(self.rdlength);
+    match self.tsig_context {
+      TsigContext::MessageInvalidPlacement => Err(ParseError::MalformedRdata(ResourceType::Tsig)),
+      TsigContext::Standalone => Tsig::try_parse(self.message, start, len),
+      TsigContext::MessageValidRequest => {
+        let tsig = Tsig::try_parse(self.message, start, len)?;
+        tsig.validate_message_direction(false)?;
+        Ok(tsig)
+      }
+      TsigContext::MessageValidResponse => {
+        let tsig = Tsig::try_parse(self.message, start, len)?;
+        tsig.validate_message_direction(true)?;
+        Ok(tsig)
+      }
+    }
   }
 
   /// Parses and validates this record's `RDATA` according to [`Self::rtype`]
@@ -331,7 +388,7 @@ impl<'a> RecordRef<'a> {
       ResourceType::Dnskey => Ok(Rdata::Dnskey(Dnskey::try_parse(raw)?)),
       ResourceType::Nsec3 => Ok(Rdata::Nsec3(Nsec3::try_parse(raw)?)),
       ResourceType::Nsec3Param => Ok(Rdata::Nsec3Param(Nsec3Param::try_parse(raw)?)),
-      ResourceType::Tsig => Ok(Rdata::Tsig(Tsig::try_parse(self.message, start, len)?)),
+      ResourceType::Tsig => Ok(Rdata::Tsig(self.parse_tsig()?)),
       ResourceType::Opt => Ok(Rdata::Opt(OptRef::from_record(*self)?)),
       _ => Ok(Rdata::Other(raw)),
     }
@@ -450,9 +507,7 @@ impl<'a> RecordRef<'a> {
         sink.write_slice(raw)
       }
       ResourceType::Tsig => {
-        let start = usize::from(self.rdata_start);
-        let len = usize::from(self.rdlength);
-        let _ = Tsig::try_parse(self.message, start, len)?;
+        let _ = self.parse_tsig()?;
         sink.write_slice(raw)
       }
       _ => {

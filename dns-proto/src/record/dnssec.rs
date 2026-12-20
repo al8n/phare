@@ -786,6 +786,10 @@ impl<'a> Tsig<'a> {
         rdata_len,
       )));
     }
+    // RFC 8945 §4.2 / §5.2.3: BADTIME (18) MUST carry a 6-byte server timestamp in Other Data.
+    if error.to_u16() == ResponseCode::BadTime.to_u16() && other_data.len() != 6 {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    }
 
     Ok(Self {
       algorithm_name,
@@ -796,6 +800,24 @@ impl<'a> Tsig<'a> {
       error,
       other_data,
     })
+  }
+
+  /// Validates direction-dependent RFC 8945 §4.2 TSIG `Error` and `Other Data`
+  /// wire constraints against the enclosing DNS message's `QR` bit.
+  #[inline]
+  pub(crate) const fn validate_message_direction(
+    &self,
+    is_response: bool,
+  ) -> Result<(), ParseError> {
+    let error_code = self.error.to_u16();
+    if (!is_response && error_code != 0)
+      || (is_response
+        && !self.other_data.is_empty()
+        && error_code != ResponseCode::BadTime.to_u16())
+    {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    }
+    Ok(())
   }
 
   /// Uncompressed MAC algorithm domain name (for example `hmac-sha256.`).
@@ -1060,6 +1082,10 @@ mod tests {
     let n = b.finish().unwrap();
     let view = MessageView::try_parse(&msg[..n]).unwrap();
     assert_eq!(view.additional().next().unwrap().rdata(), &v_d3);
+    assert_eq!(view.tsig_record().unwrap().unwrap().rdata(), &v_d3);
+    let parsed_vd3 = view.tsig().unwrap().unwrap();
+    assert_eq!(parsed_vd3.error(), ResponseCode::BAD_SIG);
+    assert_eq!(parsed_vd3.mac(), &[0xde, 0xad, 0xbe, 0xef]);
 
     // 48-bit time_signed overflow rejected by builder.
     let mut msg2 = [0u8; 128];
@@ -1389,20 +1415,271 @@ mod tests {
     b4.header_mut().flags_mut().set_response(true);
     assert!(b4.finish().is_ok());
 
-    // Standalone Tsig::try_parse remains lossless for BADTIME with empty other_data.
-    let raw_bt_empty: [u8; 21] = [
-      0x00, // alg "."
-      0x00, 0x00, 0x67, 0x63, 0x00, 0x00, // time_signed
-      0x01, 0x2C, // fudge 300
-      0x00, 0x00, // mac_size 0
-      0x12, 0x34, // original_id
-      0x00, 0x12, // error BADTIME (18)
-      0x00, 0x00, // other_len 0
-      0, 0, 0, 0,
+    // Standalone Tsig::try_parse rejects BADTIME unless Other Data is exactly 6 bytes.
+    for (other_len, expect_ok) in [(0u16, false), (5, false), (6, true), (7, false)] {
+      let mut raw = [0u8; 24];
+      raw[0] = 0x00; // alg "."
+      raw[1..7].copy_from_slice(&[0x00, 0x00, 0x67, 0x63, 0x00, 0x00]); // time_signed
+      raw[7..9].copy_from_slice(&300u16.to_be_bytes()); // fudge
+      raw[9..11].copy_from_slice(&0u16.to_be_bytes()); // mac_size
+      raw[11..13].copy_from_slice(&0x1234u16.to_be_bytes()); // original_id
+      raw[13..15].copy_from_slice(&18u16.to_be_bytes()); // error BADTIME (18)
+      raw[15..17].copy_from_slice(&other_len.to_be_bytes());
+      let total = 17 + usize::from(other_len);
+      let res = Tsig::try_parse(&raw[..total], 0, total);
+      assert_eq!(res.is_ok(), expect_ok);
+      if !expect_ok {
+        assert_eq!(
+          res.unwrap_err(),
+          ParseError::MalformedRdata(ResourceType::Tsig)
+        );
+      }
+    }
+
+    // Receive-side validation: mutate V-D3 response error from BADSIG (16) to BADTIME (18)
+    // with empty Other Data and verify MessageView::tsig(), tsig_record(), rdata_view(), and
+    // canonicalization all reject while raw rdata() stays lossless.
+    let mut bad_bt_msg = [0u8; 128];
+    let mut b_vd3 = MessageBuilder::<8>::try_new(
+      &mut bad_bt_msg,
+      Header::response_for(&Header::query(0x1234)),
+    )
+    .unwrap();
+    let vd3_mutated_rdata: [u8; 32] = [
+      0x0b, 0x68, 0x6d, 0x61, 0x63, 0x2d, 0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x00, 0x00, 0x00,
+      0x67, 0x63, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x00,
+      0x12, 0x00,
     ];
-    let lossless = Tsig::try_parse(&raw_bt_empty[..17], 0, 17).unwrap();
-    assert_eq!(lossless.error(), ResponseCode::BadTime);
-    assert!(lossless.other_data().is_empty());
+    let mut vd3_mutated = [0u8; 33];
+    vd3_mutated[..32].copy_from_slice(&vd3_mutated_rdata);
+    vd3_mutated[32] = 0x00;
+    b_vd3
+      .push_record_raw_bytes(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any.to_u16(),
+        0,
+        &vd3_mutated,
+      )
+      .unwrap();
+    let n_vd3_bad = b_vd3.finish().unwrap();
+    let v_vd3_bad = MessageView::try_parse(&bad_bt_msg[..n_vd3_bad]).unwrap();
+    assert_eq!(
+      v_vd3_bad.tsig().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    assert_eq!(
+      v_vd3_bad.tsig_record().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    let rr_bad_bt = v_vd3_bad.additional().next().unwrap();
+    assert_eq!(rr_bad_bt.rdata(), &vd3_mutated);
+    assert_eq!(
+      rr_bad_bt.rdata_view().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    let mut canon = [0u8; 64];
+    assert_eq!(
+      rr_bad_bt
+        .write_canonical_rdata_into(crate::CanonicalRdataForm::UNICAST_CANONICAL, &mut canon),
+      Err(crate::CanonicalRdataError::Parse(
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      ))
+    );
+
+    // Receive-side validation: non-BADTIME response carrying Other Data is rejected on
+    // tsig(), rdata_view(), and canonicalization while raw rdata() stays lossless.
+    let raw_tsig_noerr_other: [u8; 18] = [
+      0x00, 0x00, 0x00, 0x67, 0x63, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x77, 0x7A, 0x00, 0x00,
+      0x00, 0x01, 0x01,
+    ];
+    let mut resp_other_buf = [0u8; 128];
+    let mut rb_other = MessageBuilder::<8>::try_new(
+      &mut resp_other_buf,
+      Header::response_for(&Header::query(0x777A)),
+    )
+    .unwrap();
+    rb_other
+      .push_record_raw_bytes(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any.to_u16(),
+        0,
+        &raw_tsig_noerr_other,
+      )
+      .unwrap();
+    let n_ro = rb_other.finish().unwrap();
+    let v_ro = MessageView::try_parse(&resp_other_buf[..n_ro]).unwrap();
+    assert_eq!(
+      v_ro.tsig().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    let rr_ro = v_ro.additional().next().unwrap();
+    assert_eq!(rr_ro.rdata(), &raw_tsig_noerr_other);
+    assert_eq!(
+      rr_ro.rdata_view().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    assert_eq!(
+      rr_ro.write_canonical_rdata_into(crate::CanonicalRdataForm::UNICAST_CANONICAL, &mut canon),
+      Err(crate::CanonicalRdataError::Parse(
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      ))
+    );
+
+    // Receive-side validation: request with nonzero Error is rejected on tsig(), rdata_view(),
+    // and canonicalization.
+    let mut req_err_buf = [0u8; 128];
+    let mut qb_err = MessageBuilder::<8>::try_new(&mut req_err_buf, Header::query(0x777B)).unwrap();
+    let raw_tsig_badsig: [u8; 17] = [
+      0x00, 0x00, 0x00, 0x67, 0x63, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x77, 0x7B, 0x00, 0x10,
+      0x00, 0x00,
+    ];
+    qb_err
+      .push_record_raw_bytes(
+        RecordSection::Additional,
+        "key.example.",
+        ResourceType::Tsig,
+        DnsClass::Any.to_u16(),
+        0,
+        &raw_tsig_badsig,
+      )
+      .unwrap();
+    let n_qe = qb_err.finish().unwrap();
+    let v_qe = MessageView::try_parse(&req_err_buf[..n_qe]).unwrap();
+    assert_eq!(
+      v_qe.tsig().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    let rr_qe = v_qe.additional().next().unwrap();
+    assert_eq!(rr_qe.rdata(), &raw_tsig_badsig);
+    assert_eq!(
+      rr_qe.rdata_view().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    assert_eq!(
+      rr_qe.write_canonical_rdata_into(crate::CanonicalRdataForm::UNICAST_CANONICAL, &mut canon),
+      Err(crate::CanonicalRdataError::Parse(
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      ))
+    );
+
+    // Receive-side validation: invalid CLASS, non-zero TTL, misplaced section, non-final
+    // Additional, and duplicate TSIG records are rejected while MessageView::try_parse and
+    // raw rdata() remain lossless.
+    let raw_tsig_ok: [u8; 17] = [
+      0x00, 0x00, 0x00, 0x67, 0x63, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x77, 0x7C, 0x00, 0x00,
+      0x00, 0x00,
+    ];
+    // Helper closure builds a 1-RR wire message with arbitrary section counts, class, and TTL.
+    let build_raw_rr = |ancount: u16, nscount: u16, arcount: u16, rclass: u16, ttl: u32| {
+      let mut wire = [0u8; 12 + 1 + 10 + 17];
+      let hdr = Header::response_for(&Header::query(0x777C))
+        .with_answer_count(ancount)
+        .with_authority_count(nscount)
+        .with_additional_count(arcount);
+      hdr.write_into(&mut wire).unwrap();
+      wire[12] = 0x00; // owner "."
+      wire[13..15].copy_from_slice(&ResourceType::Tsig.to_u16().to_be_bytes());
+      wire[15..17].copy_from_slice(&rclass.to_be_bytes());
+      wire[17..21].copy_from_slice(&ttl.to_be_bytes());
+      wire[21..23].copy_from_slice(&(raw_tsig_ok.len() as u16).to_be_bytes());
+      wire[23..40].copy_from_slice(&raw_tsig_ok);
+      wire
+    };
+    for wire in [
+      // Wrong class (IN instead of ANY).
+      build_raw_rr(0, 0, 1, DnsClass::In.to_u16(), 0),
+      // Non-zero TTL.
+      build_raw_rr(0, 0, 1, DnsClass::Any.to_u16(), 60),
+      // Misplaced in Answer section.
+      build_raw_rr(1, 0, 0, DnsClass::Any.to_u16(), 0),
+      // Misplaced in Authority section.
+      build_raw_rr(0, 1, 0, DnsClass::Any.to_u16(), 0),
+    ] {
+      let v = MessageView::try_parse(&wire).unwrap();
+      assert_eq!(
+        v.tsig().unwrap_err(),
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      );
+      assert_eq!(
+        v.tsig_record().unwrap_err(),
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      );
+      let rr = v
+        .answers()
+        .chain(v.authority())
+        .chain(v.additional())
+        .next()
+        .unwrap();
+      assert_eq!(rr.rdata(), &raw_tsig_ok);
+      assert_eq!(
+        rr.rdata_view().unwrap_err(),
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      );
+      assert_eq!(
+        rr.write_canonical_rdata_into(crate::CanonicalRdataForm::UNICAST_CANONICAL, &mut canon),
+        Err(crate::CanonicalRdataError::Parse(
+          ParseError::MalformedRdata(ResourceType::Tsig)
+        ))
+      );
+    }
+
+    // Non-final TSIG in Additional (followed by an A record) and duplicate TSIG in Additional.
+    let mut non_final = [0u8; 12 + 28 + 15];
+    Header::response_for(&Header::query(0x777D))
+      .with_additional_count(2)
+      .write_into(&mut non_final)
+      .unwrap();
+    non_final[12] = 0x00;
+    non_final[13..15].copy_from_slice(&ResourceType::Tsig.to_u16().to_be_bytes());
+    non_final[15..17].copy_from_slice(&DnsClass::Any.to_u16().to_be_bytes());
+    non_final[17..21].copy_from_slice(&0u32.to_be_bytes());
+    non_final[21..23].copy_from_slice(&17u16.to_be_bytes());
+    non_final[23..40].copy_from_slice(&raw_tsig_ok);
+    non_final[40] = 0x00;
+    non_final[41..43].copy_from_slice(&ResourceType::A.to_u16().to_be_bytes());
+    non_final[43..45].copy_from_slice(&DnsClass::In.to_u16().to_be_bytes());
+    non_final[45..49].copy_from_slice(&60u32.to_be_bytes());
+    non_final[49..51].copy_from_slice(&4u16.to_be_bytes());
+    non_final[51..55].copy_from_slice(&[127, 0, 0, 1]);
+    let v_nf = MessageView::try_parse(&non_final).unwrap();
+    assert_eq!(
+      v_nf.tsig().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    let rr_nf = v_nf.additional().next().unwrap();
+    assert_eq!(
+      rr_nf.rdata_view().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+
+    let mut dup_tsig = [0u8; 12 + 28 + 28];
+    Header::response_for(&Header::query(0x777E))
+      .with_additional_count(2)
+      .write_into(&mut dup_tsig)
+      .unwrap();
+    for off in [12usize, 40usize] {
+      dup_tsig[off] = 0x00;
+      dup_tsig[off + 1..off + 3].copy_from_slice(&ResourceType::Tsig.to_u16().to_be_bytes());
+      dup_tsig[off + 3..off + 5].copy_from_slice(&DnsClass::Any.to_u16().to_be_bytes());
+      dup_tsig[off + 5..off + 9].copy_from_slice(&0u32.to_be_bytes());
+      dup_tsig[off + 9..off + 11].copy_from_slice(&17u16.to_be_bytes());
+      dup_tsig[off + 11..off + 28].copy_from_slice(&raw_tsig_ok);
+    }
+    let v_dup = MessageView::try_parse(&dup_tsig).unwrap();
+    assert_eq!(
+      v_dup.tsig().unwrap_err(),
+      ParseError::MalformedRdata(ResourceType::Tsig)
+    );
+    for rr_d in v_dup.additional() {
+      assert_eq!(
+        rr_d.rdata_view().unwrap_err(),
+        ParseError::MalformedRdata(ResourceType::Tsig)
+      );
+    }
 
     // Responses cannot carry non-empty Other Data unless Error is BADTIME (18).
     for err in [

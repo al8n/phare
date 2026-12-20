@@ -202,6 +202,12 @@ no_panic_shim! {
     if let Ok(Some(opt)) = view.opt_record() {
       acc = acc.wrapping_add(opt.rdata().len());
     }
+    if let Ok(Some(tsig_rr)) = view.tsig_record() {
+      acc = acc.wrapping_add(tsig_rr.rdata().len());
+    }
+    if let Ok(Some(tsig)) = view.tsig() {
+      acc = acc.wrapping_add(tsig.mac().len());
+    }
     acc
   }
 }
