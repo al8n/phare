@@ -68,9 +68,10 @@ no_panic_shim! {
   fn shim_rcode_and_class(raw_class: u16, high_bit: bool, lo4: u8, hi8: u8) -> u16 {
     let rc = ResponseCode::from_parts(lo4, hi8);
     let mdns = MdnsClass::from_raw(raw_class);
+    let norm = MdnsClass::new(DnsClass::from_u16(raw_class), high_bit);
     let rebuilt = mdns.class().with_mdns_bit(high_bit ^ mdns.high_bit());
     let (cls, _) = DnsClass::split_mdns_bit(rebuilt);
-    cls.to_u16() ^ rc.to_u16()
+    cls.to_u16() ^ norm.to_raw() ^ rc.to_u16()
   }
 }
 

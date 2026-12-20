@@ -118,7 +118,16 @@ impl TcpFrame {
       )));
     };
     let body_cap = body.len();
-    let n = f(body)?;
+    let n = match f(body) {
+      Ok(n) => n,
+      Err(EncodeError::BufferTooSmall(detail)) => {
+        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+          detail.needed().saturating_add(TCP_FRAME_PREFIX_SIZE),
+          total_cap,
+        )));
+      }
+      Err(err) => return Err(err),
+    };
     let Ok(len_u16) = u16::try_from(n) else {
       return Err(EncodeError::MessageTooLarge(n));
     };
@@ -212,6 +221,27 @@ mod tests {
       Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
         12, 8
       )))
+    );
+
+    // Callback BufferTooSmall is translated to total frame capacity so retry succeeds.
+    let mut exact_header = [0u8; HEADER_SIZE];
+    assert_eq!(
+      TcpFrame::build_into(&mut exact_header, |body| Header::new().write_into(body)),
+      Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        HEADER_SIZE + 2,
+        HEADER_SIZE,
+      )))
+    );
+    let mut framed_header = [0u8; HEADER_SIZE + 2];
+    assert_eq!(
+      TcpFrame::build_into(&mut framed_header, |body| Header::new().write_into(body)),
+      Ok(HEADER_SIZE + 2)
+    );
+    assert_eq!(
+      TcpFrame::build_into(&mut framed_header, |_| Err(EncodeError::MessageTooLarge(
+        70_000
+      ))),
+      Err(EncodeError::MessageTooLarge(70_000))
     );
   }
 
