@@ -509,27 +509,43 @@ impl<'a> NameRef<'a> {
   }
 
   cfg_cower! {
+    /// Returns `Ok(true)` when this name resolves cleanly to the root domain
+    /// (inline `0x00` or via valid compression pointers), `Ok(false)` when it
+    /// contains at least one label, or `Err` on a malformed pointer chain.
+    #[inline]
+    fn resolves_to_root(&self) -> Result<bool, ParseError> {
+      if self.is_root() {
+        return Ok(true);
+      }
+      match self.labels().next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(err)) => Err(err),
+      }
+    }
+
     /// Formats this domain name in canonical RFC 1035 §5.1 presentation form
     /// into a [`cower::Cow<'a, str, P>`](cower::Cow) without requiring a heap
     /// allocator.
     ///
-    /// Borrows `"."` directly with zero allocation for the root domain name;
-    /// otherwise formats directly into `P`'s owned string storage via
-    /// [`fmt::Write`].
-    pub fn try_presentation_to_cower<P>(
-      &self,
-    ) -> Result<cower::Cow<'a, str, P>, PresentationError>
+    /// Borrows `"."` directly with zero allocation for any valid root domain
+    /// name (literal or compressed); otherwise formats directly into `P`'s
+    /// owned string storage via [`fmt::Write`].
+    pub fn try_presentation_to_cower<P>(&self) -> Result<cower::Cow<'a, str, P>, fmt::Error>
     where
       P: ?Sized,
       str: cower::ToOwned<P>,
       <str as cower::ToOwned<P>>::Owned: Default + fmt::Write,
     {
-      if self.is_root() {
+      if self.resolves_to_root().map_err(|_| fmt::Error)? {
         return Ok(cower::Cow::borrowed("."));
       }
       let mut owned = <str as cower::ToOwned<P>>::Owned::default();
-      self.write_presentation(&mut owned)?;
-      Ok(cower::Cow::owned(owned))
+      match self.write_presentation(&mut owned) {
+        Ok(()) => Ok(cower::Cow::owned(owned)),
+        Err(PresentationError::Fmt(err)) => Err(err),
+        Err(PresentationError::Parse(_)) => Err(fmt::Error),
+      }
     }
   }
 
@@ -537,16 +553,16 @@ impl<'a> NameRef<'a> {
     /// Formats this domain name in canonical RFC 1035 §5.1 presentation form
     /// into a [`cower::Cow<'a, str, P>`](cower::Cow).
     ///
-    /// Borrows `"."` directly with zero allocation for the root domain name;
-    /// otherwise writes into a heap `String` and converts it into `P`'s owned
-    /// storage.
+    /// Borrows `"."` directly with zero allocation for any valid root domain
+    /// name (literal or compressed); otherwise writes into a heap `String` and
+    /// converts it into `P`'s owned storage.
     pub fn presentation_to_cower<P>(&self) -> Result<cower::Cow<'a, str, P>, ParseError>
     where
       P: ?Sized,
       str: cower::ToOwned<P>,
       <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
     {
-      if self.is_root() {
+      if self.resolves_to_root()? {
         return Ok(cower::Cow::borrowed("."));
       }
       let mut out = std::string::String::new();
@@ -559,8 +575,9 @@ impl<'a> NameRef<'a> {
     /// Returns uncompressed wire-format octets for this domain name under
     /// `case` as a [`cower::Cow<'a, [u8], P>`](cower::Cow).
     ///
-    /// Borrows directly from the backing message with zero heap allocation
-    /// whenever the name is already uncompressed and already satisfies `case`.
+    /// Borrows directly from the backing message (or static `&[0x00]` for a
+    /// compressed root) with zero heap allocation whenever the name is already
+    /// uncompressed and already satisfies `case`.
     pub fn to_wire_cower<P>(&self, case: NameCase) -> Result<cower::Cow<'a, [u8], P>, ParseError>
     where
       P: ?Sized,
@@ -571,6 +588,9 @@ impl<'a> NameRef<'a> {
         && (case == NameCase::Preserve || !wire.iter().any(u8::is_ascii_uppercase))
       {
         return Ok(cower::Cow::borrowed(wire));
+      }
+      if self.resolves_to_root()? {
+        return Ok(cower::Cow::borrowed(&[0u8]));
       }
       let mut stack = [0u8; MAX_NAME_BYTES];
       let len = match self.write_wire_into(&mut stack, case) {
@@ -1094,7 +1114,6 @@ mod tests {
   #[cfg(feature = "cower")]
   #[test]
   fn cower_bare_try_presentation_borrows_root_and_writes_inline() {
-    use super::PresentationError;
     use core::fmt;
 
     struct InlinePolicy<const N: usize>;
@@ -1135,20 +1154,35 @@ mod tests {
       type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
     }
 
+    // Literal and compressed roots both borrow "." even under a zero-capacity policy.
     let (root, _) = NameRef::try_parse(b"\x00", 0).unwrap();
-    let root_cow = root.try_presentation_to_cower::<InlinePolicy<4>>().unwrap();
+    let root_cow = root.try_presentation_to_cower::<InlinePolicy<0>>().unwrap();
     assert!(root_cow.is_borrowed());
     assert_eq!(root_cow.as_ref(), ".");
+
+    let (comp_root, _) = NameRef::try_parse(&[0x00, 0xC0, 0x00], 1).unwrap();
+    let comp_root_cow = comp_root
+      .try_presentation_to_cower::<InlinePolicy<0>>()
+      .unwrap();
+    assert!(comp_root_cow.is_borrowed());
+    assert_eq!(comp_root_cow.as_ref(), ".");
+
+    // Malformed pointer chain returns fmt::Error cleanly.
+    let (bad_ptr, _) = NameRef::try_parse(&[0xC0, 0x00], 0).unwrap();
+    assert!(matches!(
+      bad_ptr.try_presentation_to_cower::<InlinePolicy<0>>(),
+      Err(fmt::Error)
+    ));
 
     let (ex, _) = NameRef::try_parse(b"\x07Example\x03COM\x00", 0).unwrap();
     let ex_cow = ex.try_presentation_to_cower::<InlinePolicy<32>>().unwrap();
     assert!(ex_cow.is_owned());
     assert_eq!(ex_cow.as_ref(), "Example.COM.");
 
-    // Too-small fixed inline storage reports PresentationError::Fmt cleanly.
+    // Too-small fixed inline storage reports fmt::Error cleanly.
     assert!(matches!(
       ex.try_presentation_to_cower::<InlinePolicy<4>>(),
-      Err(PresentationError::Fmt(_))
+      Err(fmt::Error)
     ));
   }
 
@@ -1164,6 +1198,24 @@ mod tests {
       .unwrap();
     assert!(root_p.is_borrowed());
     assert_eq!(root_p.as_ref(), ".");
+
+    let (comp_root, _) = NameRef::try_parse(&[0x00, 0xC0, 0x00], 1).unwrap();
+    let comp_root_p = comp_root
+      .presentation_to_cower::<cower::DefaultPolicy>()
+      .unwrap();
+    assert!(comp_root_p.is_borrowed());
+    assert_eq!(comp_root_p.as_ref(), ".");
+    let comp_root_w = comp_root
+      .to_wire_cower::<cower::DefaultPolicy>(NameCase::Preserve)
+      .unwrap();
+    assert!(comp_root_w.is_borrowed());
+    assert_eq!(comp_root_w.as_ref(), b"\x00".as_slice());
+
+    let (bad_ptr, _) = NameRef::try_parse(&[0xC0, 0x00], 0).unwrap();
+    assert!(matches!(
+      bad_ptr.presentation_to_cower::<cower::DefaultPolicy>(),
+      Err(ParseError::PointerForward(_))
+    ));
 
     let plain = b"\x07example\x03com\x00";
     let (lower, _) = NameRef::try_parse(plain, 0).unwrap();

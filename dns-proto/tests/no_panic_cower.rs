@@ -86,6 +86,11 @@ fn cower_bare_presentation_helper_is_panic_free() {
     shim_name_try_presentation_to_cower(black_box(root.as_slice()), black_box(0)),
     2
   );
+  let comp_root = [0x00u8, 0xC0, 0x00];
+  assert_eq!(
+    shim_name_try_presentation_to_cower(black_box(comp_root.as_slice()), black_box(1)),
+    2
+  );
   let comp = b"\x03com\x00\x07Example\xC0\x00";
   assert_eq!(
     shim_name_try_presentation_to_cower(black_box(comp.as_slice()), black_box(5)),

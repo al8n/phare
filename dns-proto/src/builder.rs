@@ -1097,10 +1097,10 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     qtype: ResourceType,
     raw_qclass: u16,
   ) -> Result<(), EncodeError> {
-    let cp = self.snapshot();
-    let res = self.push_question_inner(name, qtype, raw_qclass);
-    if res.is_err() {
-      self.restore_snapshot(cp);
+    let mut guard = self.checkpoint();
+    let res = guard.builder.push_question_inner(name, qtype, raw_qclass);
+    if res.is_ok() {
+      guard.commit();
     }
     res
   }
@@ -1152,10 +1152,12 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     rdata: &RdataWrite<'_>,
   ) -> Result<(), EncodeError> {
-    let cp = self.snapshot();
-    let res = self.push_record_inner(section, name, rtype, raw_rclass, ttl, rdata);
-    if res.is_err() {
-      self.restore_snapshot(cp);
+    let mut guard = self.checkpoint();
+    let res = guard
+      .builder
+      .push_record_inner(section, name, rtype, raw_rclass, ttl, rdata);
+    if res.is_ok() {
+      guard.commit();
     }
     res
   }
@@ -1245,11 +1247,17 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     I: IntoIterator<Item = S>,
     S: AsRef<[u8]>,
   {
-    let cp = self.snapshot();
-    let res =
-      self.push_txt_record_raw_inner(section, name, raw_rclass, ttl, segments, normalise_empty);
-    if res.is_err() {
-      self.restore_snapshot(cp);
+    let mut guard = self.checkpoint();
+    let res = guard.builder.push_txt_record_raw_inner(
+      section,
+      name,
+      raw_rclass,
+      ttl,
+      segments,
+      normalise_empty,
+    );
+    if res.is_ok() {
+      guard.commit();
     }
     res
   }
@@ -1303,10 +1311,10 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   /// (RFC 6891 §6.1.1), enforcing root owner name (`0x00`), `OPT` type (`41`),
   /// single-`OPT` uniqueness, option validation, and atomic rollback on error.
   pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
-    let cp = self.snapshot();
-    let res = self.push_opt_additional_inner(opt);
-    if res.is_err() {
-      self.restore_snapshot(cp);
+    let mut guard = self.checkpoint();
+    let res = guard.builder.push_opt_additional_inner(opt);
+    if res.is_ok() {
+      guard.commit();
     }
     res
   }
@@ -1369,10 +1377,12 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     rdata: &[u8],
   ) -> Result<(), EncodeError> {
-    let cp = self.snapshot();
-    let res = self.push_record_raw_bytes_inner(section, name, rtype, raw_rclass, ttl, rdata);
-    if res.is_err() {
-      self.restore_snapshot(cp);
+    let mut guard = self.checkpoint();
+    let res = guard
+      .builder
+      .push_record_raw_bytes_inner(section, name, rtype, raw_rclass, ttl, rdata);
+    if res.is_ok() {
+      guard.commit();
     }
     res
   }
@@ -2078,6 +2088,66 @@ mod tests {
     assert_eq!(v3.answers().len(), 1);
     assert_eq!(v3.additional().len(), 2);
     assert!(v3.tsig().unwrap().is_some());
+  }
+
+  #[cfg(feature = "std")]
+  #[test]
+  fn push_txt_record_raw_rolls_back_on_iterator_unwind() {
+    use core::net::Ipv4Addr;
+
+    struct PanickingSegments(u8);
+    impl Iterator for PanickingSegments {
+      type Item = &'static [u8];
+      fn next(&mut self) -> Option<Self::Item> {
+        let step = self.0;
+        self.0 = self.0.wrapping_add(1);
+        match step {
+          0 => Some(b"partial=1"),
+          _ => panic!("simulated iterator unwind"),
+        }
+      }
+    }
+
+    let mut out = [0u8; 256];
+    let mut b =
+      MessageBuilder::<16>::try_new(&mut out, Header::response_for(&Header::query(0x6161)))
+        .unwrap();
+    let len_before = b.len();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = b.push_txt_record_raw(
+        RecordSection::Answer,
+        "abandoned.local.",
+        DnsClass::In.to_u16(),
+        60,
+        PanickingSegments(0),
+        true,
+      );
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(b.len(), len_before);
+    assert_eq!(b.header().answer_count(), 0);
+
+    // Appending a replacement A record after unwind must yield a clean 1-answer message
+    // with zero trailing bytes and no abandoned TXT record.
+    b.push_record(
+      RecordSection::Answer,
+      "replacement.local.",
+      ResourceType::A,
+      DnsClass::In,
+      120,
+      &crate::RdataWrite::A(Ipv4Addr::new(192, 0, 2, 9)),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert!(view.trailing_bytes().is_empty());
+    assert_eq!(view.answers().len(), 1);
+    let rr = view.answers().next().unwrap();
+    assert_eq!(rr.rtype(), ResourceType::A);
+    assert!(matches!(
+      rr.rdata_view().unwrap(),
+      crate::Rdata::A(a) if a.addr() == Ipv4Addr::new(192, 0, 2, 9)
+    ));
   }
 
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
