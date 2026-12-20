@@ -671,28 +671,62 @@ fn validate_svc_params_wire(raw: &[u8]) -> Result<(), ParseError> {
   Ok(())
 }
 
+/// Tracks the leading two octets produced by an RFC 6570 expansion.
+#[derive(Copy, Clone)]
+struct PrefixState {
+  first: u8,
+  second: u8,
+  len: u8,
+}
+
+impl PrefixState {
+  #[inline]
+  const fn empty() -> Self {
+    Self {
+      first: 0,
+      second: 0,
+      len: 0,
+    }
+  }
+
+  #[inline]
+  const fn push(&mut self, b: u8) {
+    if self.len == 0 {
+      self.first = b;
+      self.len = 1;
+    } else if self.len == 1 {
+      self.second = b;
+      self.len = 2;
+    }
+  }
+
+  /// Returns `true` when the expanded prefix starts with a single `'/'`
+  /// (non-empty HTTP `:path` origin-form, not scheme-relative `"//"`).
+  #[inline]
+  const fn is_valid_http_path(self) -> bool {
+    self.len >= 1 && self.first == b'/' && (self.len == 1 || self.second != b'/')
+  }
+}
+
 /// Validates an RFC 9461 §5 `dohpath` relative URI Template (RFC 6570) without
 /// heap allocation.
 ///
-/// Requires a relative HTTP `:path`-compatible form (starting with `'/'` and
-/// not `"//"`, or starting with `"{/"`), valid RFC 6570 literals and
-/// expressions (with no `#` fragment), and at least one `"dns"` variable.
+/// Tracks the leading characters of both RFC 8484 §4.1 expansions — GET (only
+/// `dns` defined to non-empty base64url) and POST (no variables defined) — and
+/// requires both to yield a non-empty origin-form HTTP `:path` starting with a
+/// single `'/'`, valid RFC 6570 literals and expressions without `#` fragments,
+/// and at least one unprefixed `"dns"` variable.
 fn is_valid_dohpath_template(template: &str) -> bool {
   let bytes = template.as_bytes();
-  let Some(&first) = bytes.first() else {
-    return false;
-  };
-  let starts_relative_path = if first == b'/' {
-    bytes.get(1) != Some(&b'/')
-  } else {
-    bytes.starts_with(b"{/")
-  };
-  if !starts_relative_path {
+  if bytes.is_empty() {
     return false;
   }
 
   let mut i = 0usize;
-  let mut has_dns_var = false;
+  let mut has_unprefixed_dns = false;
+  let mut get_prefix = PrefixState::empty();
+  let mut post_prefix = PrefixState::empty();
+
   while let Some(&b) = bytes.get(i) {
     if b == b'{' {
       let expr_start = i.saturating_add(1);
@@ -707,10 +741,42 @@ fn is_valid_dohpath_template(template: &str) -> bool {
         return false;
       }
       let expr = bytes.get(expr_start..j).unwrap_or(&[]);
-      let Some(expr_has_dns) = validate_uri_template_expr(expr) else {
+      let Some((op, expr_has_dns, expr_has_unprefixed_dns)) = validate_uri_template_expr(expr)
+      else {
         return false;
       };
-      has_dns_var |= expr_has_dns;
+      if expr_has_dns {
+        // Under GET only `dns` is defined (non-empty base64url, never `'/'`).
+        match op {
+          Some(b'/') => {
+            get_prefix.push(b'/');
+            get_prefix.push(b'd');
+          }
+          Some(b'.') => {
+            get_prefix.push(b'.');
+            get_prefix.push(b'd');
+          }
+          Some(b';') => {
+            get_prefix.push(b';');
+            get_prefix.push(b'd');
+          }
+          Some(b'?') => {
+            get_prefix.push(b'?');
+            get_prefix.push(b'd');
+          }
+          Some(b'&') => {
+            get_prefix.push(b'&');
+            get_prefix.push(b'd');
+          }
+          Some(b'+') | None => {
+            get_prefix.push(b'd');
+            get_prefix.push(b'd');
+          }
+          Some(_) => return false,
+        }
+      }
+      // Under POST no variables are defined, so every expression expands to "".
+      has_unprefixed_dns |= expr_has_unprefixed_dns;
       i = j.saturating_add(1);
     } else if b == b'}' {
       return false;
@@ -724,11 +790,15 @@ fn is_valid_dohpath_template(template: &str) -> bool {
       if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
         return false;
       }
+      get_prefix.push(b'%');
+      post_prefix.push(b'%');
       i = i.saturating_add(3);
     } else if b < 0x80 {
       if !is_rfc6570_ascii_literal(b) {
         return false;
       }
+      get_prefix.push(b);
+      post_prefix.push(b);
       i = i.saturating_add(1);
     } else {
       let Some(ch) = template.get(i..).and_then(|s| s.chars().next()) else {
@@ -737,10 +807,12 @@ fn is_valid_dohpath_template(template: &str) -> bool {
       if !is_rfc6570_unicode_literal(ch) {
         return false;
       }
+      get_prefix.push(b'u');
+      post_prefix.push(b'u');
       i = i.saturating_add(ch.len_utf8());
     }
   }
-  has_dns_var
+  has_unprefixed_dns && get_prefix.is_valid_http_path() && post_prefix.is_valid_http_path()
 }
 
 /// Returns `true` for ASCII octets permitted in RFC 6570 §2.1 `literals`,
@@ -783,24 +855,26 @@ const fn is_rfc6570_unicode_literal(ch: char) -> bool {
 }
 
 /// Validates an RFC 6570 §2.2 expression body (without braces), returning
-/// `Some(has_dns_var)` when valid or `None` when malformed.
-fn validate_uri_template_expr(expr: &[u8]) -> Option<bool> {
+/// `Some((operator, has_any_dns, has_unprefixed_dns))` when valid or `None`
+/// when malformed.
+fn validate_uri_template_expr(expr: &[u8]) -> Option<(Option<u8>, bool, bool)> {
   let (&first, after_first) = expr.split_first()?;
-  let varlist = match first {
-    b'+' | b'.' | b'/' | b';' | b'?' | b'&' => after_first,
+  let (op, varlist) = match first {
+    b'+' | b'.' | b'/' | b';' | b'?' | b'&' => (Some(first), after_first),
     b'#' | b'=' | b',' | b'!' | b'@' | b'|' => return None,
-    _ => expr,
+    _ => (None, expr),
   };
   if varlist.is_empty() {
     return None;
   }
-  let mut has_dns = false;
+  let mut has_any_dns = false;
+  let mut has_unprefixed_dns = false;
   for spec in varlist.split(|&b| b == b',') {
     if spec.is_empty() {
       return None;
     }
-    let varname = if let Some(prefix) = spec.strip_suffix(b"*") {
-      prefix
+    let (varname, has_prefix_mod) = if let Some(prefix) = spec.strip_suffix(b"*") {
+      (prefix, false)
     } else if let Some(colon_pos) = spec.iter().position(|&b| b == b':') {
       let name = spec.get(..colon_pos)?;
       let digits = spec.get(colon_pos.saturating_add(1)..)?;
@@ -810,21 +884,25 @@ fn validate_uri_template_expr(expr: &[u8]) -> Option<bool> {
       if !matches!(digits.first(), Some(b'1'..=b'9')) || !digits.iter().all(u8::is_ascii_digit) {
         return None;
       }
-      name
+      (name, true)
     } else {
-      spec
+      (spec, false)
     };
     if !is_valid_uri_template_varname(varname) {
       return None;
     }
     if varname == b"dns" {
-      has_dns = true;
+      has_any_dns = true;
+      if !has_prefix_mod {
+        has_unprefixed_dns = true;
+      }
     }
   }
-  Some(has_dns)
+  Some((op, has_any_dns, has_unprefixed_dns))
 }
 
-/// Validates an RFC 6570 §2.3 `varname = varchar *( ["."] varchar )`.
+/// Validates an RFC 6570 §2.3 variable name consisting of dot-separated
+/// alphanumeric, underscore, or percent-encoded segments.
 fn is_valid_uri_template_varname(name: &[u8]) -> bool {
   if name.is_empty() || name.first() == Some(&b'.') || name.last() == Some(&b'.') {
     return false;
@@ -1623,13 +1701,14 @@ mod tests {
         if d.key() == SVC_PARAM_DOHPATH && d.reason() == SvcParamErrorReason::InvalidValue
     ));
 
-    // Valid relative templates containing `dns` variable succeed on encode + parse.
+    // Valid relative templates containing an unprefixed `dns` variable succeed on encode + parse.
     let mut enc = [0u8; 128];
     for good in [
       "/dns-query{?dns}",
-      "{/dns}",
+      "/{?dns}",
+      "{/dns}/query",
       "/dns-query{?dns,extra}",
-      "/dns-query{?dns:128}",
+      "/dns-query{?dns:4}{&dns}",
       "/dns%20query{?dns*}",
     ] {
       let n = encode_https_rdata(
@@ -1640,12 +1719,17 @@ mod tests {
       assert_eq!(parsed.params().next(), Some(SvcParam::DohPath(good)));
     }
 
-    // Invalid templates rejected on encode and parse.
+    // Invalid templates rejected on encode, parse, and canonicalization.
     let mut out = [0u8; 128];
     for bad in [
       "",
       "/{",
       "/dns-query",
+      "{/unused}{?dns}",
+      "{/dns}",
+      "/{/dns}",
+      "/dns-query{?dns:1}",
+      "/dns-query{?dns:128}",
       "https://example.com/dns-query{?dns}",
       "//example.com/dns-query{?dns}",
       "dns-query{?dns}",
@@ -1675,6 +1759,18 @@ mod tests {
             if d.key() == SVC_PARAM_DOHPATH && d.reason() == SvcParamErrorReason::InvalidValue
         ),
         "expected dohpath rejection for {bad:?}"
+      );
+      let mut raw = [0u8; 96];
+      let total = 7 + bad.len();
+      raw[..7].copy_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x07, 0x00, bad.len() as u8]);
+      raw[7..total].copy_from_slice(bad.as_bytes());
+      assert!(
+        matches!(
+          Svcb::try_parse(&raw[..total], 0, total),
+          Err(ParseError::MalformedSvcParam(d))
+            if d.key() == SVC_PARAM_DOHPATH && d.reason() == SvcParamErrorReason::InvalidValue
+        ),
+        "expected wire dohpath rejection for {bad:?}"
       );
     }
 

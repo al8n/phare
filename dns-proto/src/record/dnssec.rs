@@ -1211,7 +1211,7 @@ mod tests {
       .unwrap();
       // Subsequent OPT, TSIG, typed record, and raw record all rejected.
       assert_eq!(
-        cp.push_opt_additional(&OptWrite::new(1232, &[])),
+        cp.push_opt_additional(&OptWrite::new(1232)),
         Err(EncodeError::InvalidRdata(ResourceType::Tsig))
       );
       assert_eq!(
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     // After rollback, OPT followed by final TSIG succeeds cleanly.
-    b.push_opt_additional(&OptWrite::new(1232, &[])).unwrap();
+    b.push_opt_additional(&OptWrite::new(1232)).unwrap();
     b.push_record(
       RecordSection::Additional,
       "key.example.",
