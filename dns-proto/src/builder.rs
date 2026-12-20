@@ -1097,7 +1097,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     qtype: ResourceType,
     raw_qclass: u16,
   ) -> Result<(), EncodeError> {
-    let mut guard = self.checkpoint();
+    let guard = self.checkpoint();
     let res = guard.builder.push_question_inner(name, qtype, raw_qclass);
     if res.is_ok() {
       guard.commit();
@@ -1152,7 +1152,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     rdata: &RdataWrite<'_>,
   ) -> Result<(), EncodeError> {
-    let mut guard = self.checkpoint();
+    let guard = self.checkpoint();
     let res = guard
       .builder
       .push_record_inner(section, name, rtype, raw_rclass, ttl, rdata);
@@ -1247,7 +1247,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     I: IntoIterator<Item = S>,
     S: AsRef<[u8]>,
   {
-    let mut guard = self.checkpoint();
+    let guard = self.checkpoint();
     let res = guard.builder.push_txt_record_raw_inner(
       section,
       name,
@@ -1311,7 +1311,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   /// (RFC 6891 §6.1.1), enforcing root owner name (`0x00`), `OPT` type (`41`),
   /// single-`OPT` uniqueness, option validation, and atomic rollback on error.
   pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
-    let mut guard = self.checkpoint();
+    let guard = self.checkpoint();
     let res = guard.builder.push_opt_additional_inner(opt);
     if res.is_ok() {
       guard.commit();
@@ -1377,7 +1377,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     rdata: &[u8],
   ) -> Result<(), EncodeError> {
-    let mut guard = self.checkpoint();
+    let guard = self.checkpoint();
     let res = guard
       .builder
       .push_record_raw_bytes_inner(section, name, rtype, raw_rclass, ttl, rdata);
