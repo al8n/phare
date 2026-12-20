@@ -427,11 +427,22 @@ fn wire_matches_suffix_for_case(
   wire_labels.next().is_none()
 }
 
+/// Authoritative section counts maintained independently of caller mutations to
+/// [`MessageBuilder::header_mut`].
+#[derive(Copy, Clone)]
+struct SectionCounts {
+  question: u16,
+  answer: u16,
+  authority: u16,
+  additional: u16,
+}
+
 /// Internal snapshot of a [`MessageBuilder`]'s encode state.
 #[derive(Copy, Clone)]
 struct BuilderSnapshot {
   cursor: usize,
   header: Header,
+  counts: SectionCounts,
   section: Section,
   name_case: NameCase,
   compression_mode: CompressionMode,
@@ -703,6 +714,7 @@ pub struct MessageBuilder<'a, const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
   out: &'a mut [u8],
   cursor: usize,
   header: Header,
+  counts: SectionCounts,
   section: Section,
   name_case: NameCase,
   compression_mode: CompressionMode,
@@ -747,6 +759,12 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       out,
       cursor: HEADER_SIZE,
       header: clean_header,
+      counts: SectionCounts {
+        question: 0,
+        answer: 0,
+        authority: 0,
+        additional: 0,
+      },
       section: Section::Question,
       name_case: NameCase::Preserve,
       compression_mode: CompressionMode::Unicast,
@@ -821,10 +839,19 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   }
 
   #[inline]
+  const fn sync_header_counts(&mut self) {
+    self.header.set_question_count(self.counts.question);
+    self.header.set_answer_count(self.counts.answer);
+    self.header.set_authority_count(self.counts.authority);
+    self.header.set_additional_count(self.counts.additional);
+  }
+
+  #[inline]
   const fn snapshot(&self) -> BuilderSnapshot {
     BuilderSnapshot {
       cursor: self.cursor,
       header: self.header,
+      counts: self.counts,
       section: self.section,
       name_case: self.name_case,
       compression_mode: self.compression_mode,
@@ -837,6 +864,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   const fn restore_snapshot(&mut self, cp: BuilderSnapshot) {
     self.cursor = cp.cursor;
     self.header = cp.header;
+    self.counts = cp.counts;
     self.section = cp.section;
     self.name_case = cp.name_case;
     self.compression_mode = cp.compression_mode;
@@ -867,7 +895,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   where
     F: FnOnce(&mut BuilderScope<'_, 'a, COMP_N>) -> Result<T, E>,
   {
-    let mut guard = self.checkpoint();
+    let guard = self.checkpoint();
     let res = {
       let mut scope = BuilderScope {
         builder: &mut *guard.builder,
@@ -913,16 +941,16 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     raw_qclass: u16,
   ) -> Result<(), EncodeError> {
     self.advance_section(Section::Question)?;
-    let next_count = self
-      .header
-      .question_count()
+    let _ = self
+      .counts
+      .question
       .checked_add(1)
       .ok_or(EncodeError::SectionCountOverflow(Section::Question))?;
     self.write_name(name, true)?;
     let [t0, t1] = qtype.to_u16().to_be_bytes();
     let [c0, c1] = raw_qclass.to_be_bytes();
     self.write_slice(&[t0, t1, c0, c1])?;
-    self.header.set_question_count(next_count);
+    self.increment_section_count(Section::Question)?;
     Ok(())
   }
 
@@ -991,7 +1019,11 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
 
   /// Finalizes the message by writing the 12-byte header into `out[..12]` and
   /// returns total encoded bytes written.
-  pub fn finish(self) -> Result<usize, EncodeError> {
+  ///
+  /// Authoritative section counts for all committed questions and records are
+  /// reconciled into the header before writing, while preserving caller edits
+  /// to transaction ID and flags.
+  pub fn finish(mut self) -> Result<usize, EncodeError> {
     if self.cursor > self.out.len() {
       return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
         self.cursor,
@@ -1001,6 +1033,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     if self.cursor > MAX_MESSAGE_BYTES {
       return Err(EncodeError::MessageTooLarge(self.cursor));
     }
+    self.sync_header_counts();
     self.header.write_into(self.out)?;
     Ok(self.cursor)
   }
@@ -1018,43 +1051,41 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     Ok(())
   }
 
-  /// Increments the header counter for `section`, failing on `u16::MAX` overflow.
+  /// Increments the authoritative counter for `section`, failing on `u16::MAX`
+  /// overflow, and reconciles all four counts into `self.header`.
   #[inline]
   pub(crate) fn increment_section_count(&mut self, section: Section) -> Result<(), EncodeError> {
     match section {
       Section::Question => {
-        let next = self
-          .header
-          .question_count()
+        self.counts.question = self
+          .counts
+          .question
           .checked_add(1)
           .ok_or(EncodeError::SectionCountOverflow(section))?;
-        self.header.set_question_count(next);
       }
       Section::Answer => {
-        let next = self
-          .header
-          .answer_count()
+        self.counts.answer = self
+          .counts
+          .answer
           .checked_add(1)
           .ok_or(EncodeError::SectionCountOverflow(section))?;
-        self.header.set_answer_count(next);
       }
       Section::Authority => {
-        let next = self
-          .header
-          .authority_count()
+        self.counts.authority = self
+          .counts
+          .authority
           .checked_add(1)
           .ok_or(EncodeError::SectionCountOverflow(section))?;
-        self.header.set_authority_count(next);
       }
       Section::Additional => {
-        let next = self
-          .header
-          .additional_count()
+        self.counts.additional = self
+          .counts
+          .additional
           .checked_add(1)
           .ok_or(EncodeError::SectionCountOverflow(section))?;
-        self.header.set_additional_count(next);
       }
     }
+    self.sync_header_counts();
     Ok(())
   }
 
@@ -1085,11 +1116,33 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     let mut scratch = [0u8; MAX_NAME_BYTES];
     let mut labels: [&[u8]; MAX_LABELS] = [&[]; MAX_LABELS];
     let nlabels = name.collect_labels(&mut scratch, &mut labels)?;
-    if nlabels == 0 {
+    let Some(active_labels) = labels.get(..nlabels) else {
+      return Err(EncodeError::InvalidName(NameError::NameTooLong(
+        NameTooLongDetail::new(MAX_NAME_BYTES.saturating_add(1)),
+      )));
+    };
+    if active_labels.is_empty() {
       return self.write_u8(0);
     }
 
-    let active_labels = labels.get(..nlabels).unwrap_or(&[]);
+    let mut wire_octets = 1usize;
+    for &label in active_labels {
+      if label.is_empty() {
+        return Err(EncodeError::InvalidName(NameError::EmptyLabel));
+      }
+      if label.len() > usize::from(MAX_LABEL_BYTES) {
+        return Err(EncodeError::InvalidName(NameError::LabelTooLong(
+          LabelTooLongDetail::new(label.len()),
+        )));
+      }
+      wire_octets = wire_octets.saturating_add(1usize.saturating_add(label.len()));
+      if wire_octets > MAX_NAME_BYTES {
+        return Err(EncodeError::InvalidName(NameError::NameTooLong(
+          NameTooLongDetail::new(wire_octets),
+        )));
+      }
+    }
+
     let use_comp = allow_compress && COMP_N > 0 && self.compression_mode != CompressionMode::None;
 
     let mut suffix_start = nlabels;
@@ -1712,5 +1765,141 @@ mod tests {
     let mut pres = Rendered::empty();
     q.qname().write_presentation(&mut pres).unwrap();
     assert_eq!(pres.as_str(), "svc.example.");
+  }
+
+  struct UncheckedWireName<'a> {
+    labels: &'a [&'a [u8]],
+    override_count: Option<usize>,
+  }
+
+  impl super::WireName for UncheckedWireName<'_> {
+    fn collect_labels<'b>(
+      &'b self,
+      _scratch: &'b mut [u8; crate::constants::MAX_NAME_BYTES],
+      out_labels: &mut [&'b [u8]; crate::constants::MAX_LABELS],
+    ) -> Result<usize, EncodeError> {
+      for (slot, &label) in out_labels.iter_mut().zip(self.labels.iter()) {
+        *slot = label;
+      }
+      Ok(self.override_count.unwrap_or(self.labels.len()))
+    }
+  }
+
+  #[test]
+  fn write_name_validates_custom_wire_name_limits_before_compression() {
+    let l63 = [b'a'; 63];
+    let l61 = [b'b'; 61];
+    let l62 = [b'b'; 62];
+    let l64 = [b'c'; 64];
+
+    for mode in [CompressionMode::None, CompressionMode::Unicast] {
+      // Exact 255 expanded bytes succeeds and round-trips cleanly.
+      let ok_255 = UncheckedWireName {
+        labels: &[&l63[..], &l63[..], &l63[..], &l61[..]],
+        override_count: None,
+      };
+      let mut out = [0u8; 512];
+      let mut b = MessageBuilder::<16>::try_new(&mut out, Header::query(0x1111))
+        .unwrap()
+        .with_compression_mode(mode);
+      b.push_question(&ok_255, ResourceType::A, DnsClass::In)
+        .unwrap();
+      let len_after_ok = b.len();
+
+      // 256 expanded bytes (63+63+63+62 + 4 len + 1 root) must fail with NameTooLong and rollback.
+      let bad_256 = UncheckedWireName {
+        labels: &[&l63[..], &l63[..], &l63[..], &l62[..]],
+        override_count: None,
+      };
+      assert!(matches!(
+        b.push_question(&bad_256, ResourceType::A, DnsClass::In),
+        Err(EncodeError::InvalidName(crate::error::NameError::NameTooLong(d))) if d.len() == 256
+      ));
+      assert_eq!(b.len(), len_after_ok);
+      assert_eq!(b.header().question_count(), 1);
+
+      // Empty label, >63 label, and out-of-range label count are all rejected cleanly.
+      let bad_empty = UncheckedWireName {
+        labels: &[b""],
+        override_count: None,
+      };
+      assert!(matches!(
+        b.push_question(&bad_empty, ResourceType::A, DnsClass::In),
+        Err(EncodeError::InvalidName(
+          crate::error::NameError::EmptyLabel
+        ))
+      ));
+      let bad_label = UncheckedWireName {
+        labels: &[&l64[..]],
+        override_count: None,
+      };
+      assert!(matches!(
+        b.push_question(&bad_label, ResourceType::A, DnsClass::In),
+        Err(EncodeError::InvalidName(crate::error::NameError::LabelTooLong(d))) if d.len() == 64
+      ));
+      let bad_count = UncheckedWireName {
+        labels: &[b"a"],
+        override_count: Some(crate::constants::MAX_LABELS + 1),
+      };
+      assert!(matches!(
+        b.push_question(&bad_count, ResourceType::A, DnsClass::In),
+        Err(EncodeError::InvalidName(
+          crate::error::NameError::NameTooLong(_)
+        ))
+      ));
+
+      let n = b.finish().unwrap();
+      let view = MessageView::try_parse(&out[..n]).unwrap();
+      assert_eq!(view.questions().len(), 1);
+      assert_eq!(view.questions().next().unwrap().qname().validate(), Ok(255));
+    }
+  }
+
+  #[test]
+  fn header_mut_replacement_preserves_authoritative_section_counts() {
+    let query = Header::query(0x2468);
+    let mut out = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut out, query).unwrap();
+    b.push_question("a.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    let saved_after_q1 = *b.header();
+
+    // Replacing the header resets its own counts, but finish() must preserve ID/flags
+    // and write authoritative counts so MessageView sees all entries with zero trailing bytes.
+    *b.header_mut() = Header::response_for(&query);
+    b.push_question("b.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    assert_eq!(b.header().question_count(), 2);
+    assert!(b.header().flags().is_response());
+
+    // Nested rollback restores both header edits and authoritative counts.
+    let err: Result<(), &str> = b.try_with_checkpoint(|scope| {
+      *scope.header_mut() = Header::query(0x9999);
+      scope
+        .push_record_raw_bytes(
+          RecordSection::Answer,
+          "a.",
+          ResourceType::A,
+          DnsClass::In.to_u16(),
+          60,
+          &[192, 0, 2, 1],
+        )
+        .unwrap();
+      Err("rollback")
+    });
+    assert_eq!(err, Err("rollback"));
+    assert_eq!(b.header().id(), 0x2468);
+    assert!(b.header().flags().is_response());
+    assert_eq!(b.header().question_count(), 2);
+    assert_eq!(b.header().answer_count(), 0);
+
+    // Restoring an older saved header right before finish() must not drop Q2.
+    *b.header_mut() = saved_after_q1;
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert_eq!(view.header().id(), 0x2468);
+    assert!(!view.header().flags().is_response());
+    assert_eq!(view.questions().len(), 2);
+    assert!(view.trailing_bytes().is_empty());
   }
 }
