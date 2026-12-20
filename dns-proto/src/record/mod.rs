@@ -291,9 +291,10 @@ impl<'a> RecordRef<'a> {
   }
 
   /// Parses and validates a `TSIG` record's wire fields (`CLASS` `ANY`, zero
-  /// `TTL`, unique final Additional placement when message-backed, uncompressed
-  /// `Algorithm Name`, `BADTIME` 6-byte `Other Data`, and `QR`-dependent
-  /// `Error` / `Other Data` constraints per RFC 8945 §4.2 and §5.1).
+  /// `TTL`, valid owner key name, unique final Additional placement when
+  /// message-backed, uncompressed `Algorithm Name`, `BADTIME` 6-byte
+  /// `Other Data`, and `QR`-dependent `Error` and `Other Data` constraints per
+  /// RFC 8945 §4.2 and §5.1).
   pub(crate) fn parse_tsig(&self) -> Result<Tsig<'a>, ParseError> {
     if self.raw_rclass != DnsClass::Any.to_u16() || self.ttl != 0 {
       return Err(ParseError::MalformedRdata(ResourceType::Tsig));
@@ -302,13 +303,18 @@ impl<'a> RecordRef<'a> {
     let len = usize::from(self.rdlength);
     match self.tsig_context {
       TsigContext::MessageInvalidPlacement => Err(ParseError::MalformedRdata(ResourceType::Tsig)),
-      TsigContext::Standalone => Tsig::try_parse(self.message, start, len),
+      TsigContext::Standalone => {
+        let _ = self.name.validate()?;
+        Tsig::try_parse(self.message, start, len)
+      }
       TsigContext::MessageValidRequest => {
+        let _ = self.name.validate()?;
         let tsig = Tsig::try_parse(self.message, start, len)?;
         tsig.validate_message_direction(false)?;
         Ok(tsig)
       }
       TsigContext::MessageValidResponse => {
+        let _ = self.name.validate()?;
         let tsig = Tsig::try_parse(self.message, start, len)?;
         tsig.validate_message_direction(true)?;
         Ok(tsig)

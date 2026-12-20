@@ -15,7 +15,7 @@ use crate::{
   header::Header,
   name::{NameCase, NameRef, collect_presentation_labels},
   rcode::ResponseCode,
-  record::{RdataWrite, encode_rdata_write},
+  record::{RdataWrite, Tsig, encode_rdata_write},
   rtype::{CompressionProfile, ResourceType},
   swar,
 };
@@ -1153,10 +1153,15 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
           error_code: t.error_code(),
           other_data_nonempty: t.has_other_data(),
         },
-        _ => TsigState::Present {
-          error_code: 0,
-          other_data_nonempty: false,
-        },
+        RdataWrite::Raw(raw) => {
+          let parsed = Tsig::try_parse(raw, 0, raw.len())
+            .map_err(|_| EncodeError::InvalidRdata(ResourceType::Tsig))?;
+          TsigState::Present {
+            error_code: parsed.error().to_u16(),
+            other_data_nonempty: !parsed.other_data().is_empty(),
+          }
+        }
+        _ => return Err(EncodeError::InvalidRdata(ResourceType::Tsig)),
       };
     }
     self.write_name(name, true)?;
@@ -1290,9 +1295,11 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
         {
           return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
         }
+        let parsed = Tsig::try_parse(rdata, 0, rdata.len())
+          .map_err(|_| EncodeError::InvalidRdata(ResourceType::Tsig))?;
         self.tsig = TsigState::Present {
-          error_code: 0,
-          other_data_nonempty: false,
+          error_code: parsed.error().to_u16(),
+          other_data_nonempty: !parsed.other_data().is_empty(),
         };
       }
       self.write_name(name, true)?;
