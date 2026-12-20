@@ -250,8 +250,8 @@ impl<'a> RecordRef<'a> {
   /// Applies the exact compression table for `form.profile()`
   /// (`CompressionProfile::UnicastReceive` per RFC 3597 §4 or
   /// `CompressionProfile::Mdns` per RFC 6762 §18.14), expands eligible embedded
-  /// domain names under `form.case()`, validates `TXT`/`NSEC`/`A`/`AAAA`
-  /// framing, and leaves opaque types verbatim without sniffing `0xC0`.
+  /// domain names under `form.case()`, validates known core RDATA framing,
+  /// and leaves opaque types verbatim without sniffing `0xC0`.
   pub fn write_canonical_rdata_into(
     &self,
     form: CanonicalRdataForm,
@@ -317,12 +317,20 @@ impl<'a> RecordRef<'a> {
         let _ = Aaaa::try_parse(raw)?;
         sink.write_slice(raw)
       }
+      ResourceType::Hinfo => {
+        let _ = Hinfo::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
       _ => match self.rtype.rdata_compression(form.profile()) {
-        RdataCompression::Opaque => sink.write_slice(raw),
+        RdataCompression::Opaque => {
+          self.validate_known_opaque_rdata()?;
+          sink.write_slice(raw)
+        }
         RdataCompression::LeadNames(layout) => {
           let rdata_start = usize::from(self.rdata_start);
           let rdlen = usize::from(self.rdlength);
           let rdata_end = rdata_start.saturating_add(rdlen);
+          let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
           let lead = layout.lead();
           if lead > rdlen {
             return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
@@ -334,7 +342,7 @@ impl<'a> RecordRef<'a> {
 
           let mut name_buf = [0u8; MAX_NAME_BYTES];
           for _ in 0..layout.names() {
-            let (name, consumed) = NameRef::try_parse(self.message, cursor)?;
+            let (name, consumed) = NameRef::try_parse(rdata_prefix, cursor)?;
             let next_cursor = cursor.saturating_add(consumed);
             if next_cursor > rdata_end {
               return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
@@ -382,6 +390,7 @@ impl<'a> RecordRef<'a> {
           let rdata_start = usize::from(self.rdata_start);
           let rdlen = usize::from(self.rdlength);
           let rdata_end = rdata_start.saturating_add(rdlen);
+          let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
           if rdlen < 4 {
             return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
               BufferTooShortDetail::new(4, rdata_start, rdlen),
@@ -393,14 +402,14 @@ impl<'a> RecordRef<'a> {
           // Three `<character-string>` fields: flags, services, regexp.
           for _ in 0..3 {
             let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-            let (val, _) = self::core::parse_character_string(rem)?;
+            let (val, _) = self::core::parse_character_string(rem, cursor)?;
             let step = 1usize.saturating_add(val.len());
             let next_cursor = cursor.saturating_add(step);
             sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))?;
             cursor = next_cursor;
           }
 
-          let (replacement, consumed) = NameRef::try_parse(self.message, cursor)?;
+          let (replacement, consumed) = NameRef::try_parse(rdata_prefix, cursor)?;
           let next_cursor = cursor.saturating_add(consumed);
           if next_cursor > rdata_end {
             return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
@@ -417,6 +426,98 @@ impl<'a> RecordRef<'a> {
           sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))
         }
       },
+    }
+  }
+
+  /// Validates known core types whose embedded names are non-compressible
+  /// under the active [`CompressionProfile`] (`RdataCompression::Opaque`),
+  /// rejecting packet-relative pointers, trailing bytes, or malformed bitmaps
+  /// while leaving unknown/private types strictly verbatim.
+  fn validate_known_opaque_rdata(&self) -> Result<(), ParseError> {
+    let rdata_start = usize::from(self.rdata_start);
+    let rdlen = usize::from(self.rdlength);
+    let rdata_end = rdata_start.saturating_add(rdlen);
+    let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
+    match self.rtype {
+      ResourceType::Dname => {
+        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, rdata_start)?;
+        if consumed > rdlen {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            consumed,
+            rdata_start,
+            rdlen,
+          )));
+        }
+        if consumed < rdlen {
+          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+            consumed, rdlen,
+          )));
+        }
+        Ok(())
+      }
+      ResourceType::Nsec => {
+        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, rdata_start)?;
+        if consumed > rdlen {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            consumed,
+            rdata_start,
+            rdlen,
+          )));
+        }
+        let bm_start = rdata_start.saturating_add(consumed);
+        let bm_raw = self.message.get(bm_start..rdata_end).unwrap_or(&[]);
+        let _ = TypeBitmap::try_parse(bm_raw)?;
+        Ok(())
+      }
+      ResourceType::Srv => {
+        if rdlen < 6 {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            6,
+            rdata_start,
+            rdlen,
+          )));
+        }
+        let name_start = rdata_start.saturating_add(6);
+        let rem_len = rdlen.saturating_sub(6);
+        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, name_start)?;
+        if consumed > rem_len {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            consumed, name_start, rem_len,
+          )));
+        }
+        if consumed < rem_len {
+          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+            6usize.saturating_add(consumed),
+            rdlen,
+          )));
+        }
+        Ok(())
+      }
+      ResourceType::Kx => {
+        if rdlen < 2 {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            2,
+            rdata_start,
+            rdlen,
+          )));
+        }
+        let name_start = rdata_start.saturating_add(2);
+        let rem_len = rdlen.saturating_sub(2);
+        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, name_start)?;
+        if consumed > rem_len {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            consumed, name_start, rem_len,
+          )));
+        }
+        if consumed < rem_len {
+          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+            2usize.saturating_add(consumed),
+            rdlen,
+          )));
+        }
+        Ok(())
+      }
+      _ => Ok(()),
     }
   }
 }
@@ -1319,6 +1420,145 @@ mod tests {
     assert_eq!(
       soa_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut exact),
       Ok(22)
+    );
+  }
+
+  #[test]
+  fn unicast_canonical_validates_dname_nsec_hinfo_and_diagnostics() {
+    // Unicast canonical DNAME must reject packet-relative pointers and trailing bytes.
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(1)).unwrap();
+    b.push_question("target.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "d.example.",
+      ResourceType::Dname,
+      DnsClass::In.to_u16(),
+      60,
+      &[0xC0, 0x0C],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "n.example.",
+      ResourceType::Nsec,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0x01, 0x00],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "h.example.",
+      ResourceType::Hinfo,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0xFF],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "mx.example.",
+      ResourceType::Mx,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x0A, 0x00, 0xFF],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "srv.example.",
+      ResourceType::Srv,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0xFF],
+    )
+    .unwrap();
+    let valid_dname = b"\x03FOO\x00";
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "d2.example.",
+      ResourceType::Dname,
+      DnsClass::In.to_u16(),
+      60,
+      valid_dname,
+    )
+    .unwrap();
+    let valid_nsec = b"\x03BAR\x00\x00\x01\x40";
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "n2.example.",
+      ResourceType::Nsec,
+      DnsClass::In.to_u16(),
+      60,
+      valid_nsec,
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let dname_rr = ans.next().unwrap();
+    let nsec_rr = ans.next().unwrap();
+    let hinfo_rr = ans.next().unwrap();
+    let mx_rr = ans.next().unwrap();
+    let srv_rr = ans.next().unwrap();
+    let valid_dname_rr = ans.next().unwrap();
+    let valid_nsec_rr = ans.next().unwrap();
+
+    let mut out = [0u8; 64];
+    assert!(matches!(
+      dname_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    assert!(matches!(
+      nsec_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::MalformedTypeBitmap(
+        _
+      )))
+    ));
+    assert!(matches!(
+      hinfo_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(d)))
+        if d.expected() == 2 && d.actual() == 3
+    ));
+    assert_eq!(
+      valid_dname_rr
+        .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+        .unwrap(),
+      valid_dname.len()
+    );
+    assert_eq!(&out[..valid_dname.len()], valid_dname);
+    assert_eq!(
+      valid_nsec_rr
+        .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+        .unwrap(),
+      valid_nsec.len()
+    );
+    assert_eq!(&out[..valid_nsec.len()], valid_nsec);
+    assert!(matches!(
+      mx_rr.rdata_view(),
+      Err(ParseError::TrailingRdata(d)) if d.expected() == 3 && d.actual() == 4
+    ));
+    assert!(matches!(
+      srv_rr.rdata_view(),
+      Err(ParseError::TrailingRdata(d)) if d.expected() == 7 && d.actual() == 8
+    ));
+
+    // Truncated second character-string reports exact offset 3 (not 1).
+    assert!(matches!(
+      Txt::try_parse(&[1, b'X', 2, b'Y']),
+      Err(ParseError::BufferTooShort(d)) if d.needed() == 2 && d.at() == 3 && d.have() == 1
+    ));
+
+    // CompressionTable Debug is bounded regardless of COMP_N.
+    let big_tbl = crate::builder::CompressionTable::<1024>::new();
+    let dbg_str = crate::debug_probe::Rendered::new(format_args!("{big_tbl:?}"));
+    assert_eq!(
+      dbg_str.as_str(),
+      "CompressionTable { used: 0, capacity: 1024 }"
     );
   }
 }

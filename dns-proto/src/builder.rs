@@ -293,10 +293,21 @@ cfg_heap! {
 ///    preventing both hash-collision corruption and silent case changes.
 /// 3. Candidate verification reserves one hop against [`MAX_POINTER_HOPS`] so
 ///    the newly emitted pointer never exceeds the decoder's hop ceiling.
-#[derive(Debug, Copy, Clone)]
+///
+/// [`fmt::Debug`] is bounded and redacted, printing only `used` and `capacity`.
+#[derive(Copy, Clone)]
 pub struct CompressionTable<const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
   entries: [(u64, u16); COMP_N],
   used: usize,
+}
+
+impl<const COMP_N: usize> fmt::Debug for CompressionTable<COMP_N> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("CompressionTable")
+      .field("used", &self.used)
+      .field("capacity", &COMP_N)
+      .finish()
+  }
 }
 
 impl<const COMP_N: usize> CompressionTable<COMP_N> {

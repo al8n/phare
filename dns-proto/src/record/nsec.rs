@@ -276,7 +276,9 @@ impl<'a> Nsec<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
-    let (next_domain, name_len) = NameRef::try_parse(message, rdata_start)?;
+    let bm_end = rdata_start.saturating_add(rdata_len);
+    let rdata_prefix = message.get(..bm_end).unwrap_or(message);
+    let (next_domain, name_len) = NameRef::try_parse(rdata_prefix, rdata_start)?;
     if name_len > rdata_len {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         name_len,
@@ -285,7 +287,6 @@ impl<'a> Nsec<'a> {
       )));
     }
     let bm_start = rdata_start.saturating_add(name_len);
-    let bm_end = rdata_start.saturating_add(rdata_len);
     let bm_raw = message.get(bm_start..bm_end).unwrap_or(&[]);
     let type_bitmap = TypeBitmap::try_parse(bm_raw)?;
     Ok(Self {
