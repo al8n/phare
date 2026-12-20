@@ -355,35 +355,7 @@ impl<'a> RecordRef<'a> {
           }
 
           let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-          match self.rtype {
-            ResourceType::Nsec => {
-              let _ = TypeBitmap::try_parse(rem)?;
-            }
-            ResourceType::Soa => {
-              if rem.len() < 20 {
-                return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-                  BufferTooShortDetail::new(20, cursor, rem.len()),
-                )));
-              }
-              if rem.len() > 20 {
-                return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-                  TrailingRdataDetail::new(
-                    rdlen.saturating_sub(rem.len()).saturating_add(20),
-                    rdlen,
-                  ),
-                )));
-              }
-            }
-            // SIG (signature tail) and NXT (legacy bitmap tail) carry variable trailing fields.
-            ResourceType::Sig | ResourceType::Nxt => {}
-            // All other recognized LeadNames layouts end immediately after their names.
-            _ if !rem.is_empty() => {
-              return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-                TrailingRdataDetail::new(cursor.saturating_sub(rdata_start), rdlen),
-              )));
-            }
-            _ => {}
-          }
+          self.validate_lead_names_tail(rdata_start, rdlen, cursor, rem)?;
           sink.write_slice(rem)
         }
         RdataCompression::Naptr => {
@@ -429,95 +401,122 @@ impl<'a> RecordRef<'a> {
     }
   }
 
-  /// Validates known core types whose embedded names are non-compressible
-  /// under the active [`CompressionProfile`] (`RdataCompression::Opaque`),
-  /// rejecting packet-relative pointers, trailing bytes, or malformed bitmaps
-  /// while leaving unknown/private types strictly verbatim.
+  /// Validates tail octets following embedded names for a `LeadNames` layout.
+  fn validate_lead_names_tail(
+    &self,
+    rdata_start: usize,
+    rdlen: usize,
+    cursor: usize,
+    rem: &[u8],
+  ) -> Result<(), ParseError> {
+    match self.rtype {
+      ResourceType::Nsec => {
+        let _ = TypeBitmap::try_parse(rem)?;
+      }
+      ResourceType::Soa => {
+        if rem.len() < 20 {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            20,
+            cursor,
+            rem.len(),
+          )));
+        }
+        if rem.len() > 20 {
+          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+            rdlen.saturating_sub(rem.len()).saturating_add(20),
+            rdlen,
+          )));
+        }
+      }
+      // SIG (signature tail) and NXT (legacy bitmap tail) carry variable trailing fields.
+      ResourceType::Sig | ResourceType::Nxt => {}
+      // All other recognized LeadNames layouts end immediately after their names.
+      _ if !rem.is_empty() => {
+        return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+          cursor.saturating_sub(rdata_start),
+          rdlen,
+        )));
+      }
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// Validates known name-bearing types whose embedded names are
+  /// non-compressible under the active [`CompressionProfile`]
+  /// (`RdataCompression::Opaque`), rejecting packet-relative pointers, trailing
+  /// bytes, or malformed bitmaps while leaving unknown/private types strictly
+  /// verbatim.
   fn validate_known_opaque_rdata(&self) -> Result<(), ParseError> {
+    let layout = match self
+      .rtype
+      .rdata_compression(CompressionProfile::UnicastReceive)
+    {
+      RdataCompression::Opaque => self.rtype.rdata_compression(CompressionProfile::Mdns),
+      known => known,
+    };
     let rdata_start = usize::from(self.rdata_start);
     let rdlen = usize::from(self.rdlength);
     let rdata_end = rdata_start.saturating_add(rdlen);
     let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
-    match self.rtype {
-      ResourceType::Dname => {
-        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, rdata_start)?;
-        if consumed > rdlen {
+    match layout {
+      RdataCompression::Opaque => Ok(()),
+      RdataCompression::LeadNames(lead_layout) => {
+        let lead = lead_layout.lead();
+        if lead > rdlen {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            lead,
+            rdata_start,
+            rdlen,
+          )));
+        }
+        let mut cursor = rdata_start.saturating_add(lead);
+        for _ in 0..lead_layout.names() {
+          let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, cursor)?;
+          let next_cursor = cursor.saturating_add(consumed);
+          if next_cursor > rdata_end {
+            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+              consumed,
+              cursor,
+              rdata_end.saturating_sub(cursor),
+            )));
+          }
+          cursor = next_cursor;
+        }
+        let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+        self.validate_lead_names_tail(rdata_start, rdlen, cursor, rem)
+      }
+      RdataCompression::Naptr => {
+        if rdlen < 4 {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            4,
+            rdata_start,
+            rdlen,
+          )));
+        }
+        let mut cursor = rdata_start.saturating_add(4);
+        for _ in 0..3 {
+          let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+          let (val, _) = self::core::parse_character_string(rem, cursor)?;
+          cursor = cursor.saturating_add(1).saturating_add(val.len());
+        }
+        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, cursor)?;
+        let next_cursor = cursor.saturating_add(consumed);
+        if next_cursor > rdata_end {
           return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
             consumed,
-            rdata_start,
-            rdlen,
+            cursor,
+            rdata_end.saturating_sub(cursor),
           )));
         }
-        if consumed < rdlen {
+        if next_cursor < rdata_end {
           return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-            consumed, rdlen,
-          )));
-        }
-        Ok(())
-      }
-      ResourceType::Nsec => {
-        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, rdata_start)?;
-        if consumed > rdlen {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            consumed,
-            rdata_start,
-            rdlen,
-          )));
-        }
-        let bm_start = rdata_start.saturating_add(consumed);
-        let bm_raw = self.message.get(bm_start..rdata_end).unwrap_or(&[]);
-        let _ = TypeBitmap::try_parse(bm_raw)?;
-        Ok(())
-      }
-      ResourceType::Srv => {
-        if rdlen < 6 {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            6,
-            rdata_start,
-            rdlen,
-          )));
-        }
-        let name_start = rdata_start.saturating_add(6);
-        let rem_len = rdlen.saturating_sub(6);
-        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, name_start)?;
-        if consumed > rem_len {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            consumed, name_start, rem_len,
-          )));
-        }
-        if consumed < rem_len {
-          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-            6usize.saturating_add(consumed),
+            next_cursor.saturating_sub(rdata_start),
             rdlen,
           )));
         }
         Ok(())
       }
-      ResourceType::Kx => {
-        if rdlen < 2 {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            2,
-            rdata_start,
-            rdlen,
-          )));
-        }
-        let name_start = rdata_start.saturating_add(2);
-        let rem_len = rdlen.saturating_sub(2);
-        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, name_start)?;
-        if consumed > rem_len {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            consumed, name_start, rem_len,
-          )));
-        }
-        if consumed < rem_len {
-          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-            2usize.saturating_add(consumed),
-            rdlen,
-          )));
-        }
-        Ok(())
-      }
-      _ => Ok(()),
     }
   }
 }
@@ -1560,5 +1559,105 @@ mod tests {
       dbg_str.as_str(),
       "CompressionTable { used: 0, capacity: 1024 }"
     );
+  }
+
+  #[test]
+  fn opaque_canonical_validates_all_known_name_layouts_across_profiles() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(2)).unwrap();
+    b.push_question("target.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "m1.example.",
+      ResourceType::Minfo,
+      DnsClass::In.to_u16(),
+      60,
+      &[0xC0, 0x0C, 0x00],
+    )
+    .unwrap();
+    let valid_minfo = b"\x01A\x00\x01B\x00";
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "m2.example.",
+      ResourceType::Minfo,
+      DnsClass::In.to_u16(),
+      60,
+      valid_minfo,
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "rp.example.",
+      ResourceType::Rp,
+      DnsClass::In.to_u16(),
+      60,
+      &[0xC0, 0x0C, 0x00],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "naptr.example.",
+      ResourceType::Naptr,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x0A, 0x00, 0x14, 0x00, 0x00, 0x00, 0xC0, 0x0C],
+    )
+    .unwrap();
+    let private_raw = &[0xC0, 0x0C];
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "priv.example.",
+      ResourceType::Unknown(65280),
+      DnsClass::In.to_u16(),
+      60,
+      private_raw,
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let minfo_bad = ans.next().unwrap();
+    let minfo_ok = ans.next().unwrap();
+    let rp_bad = ans.next().unwrap();
+    let naptr_bad = ans.next().unwrap();
+    let priv_rr = ans.next().unwrap();
+
+    let emit_form =
+      CanonicalRdataForm::new(CompressionProfile::UnicastEmit, NameCase::Lowercase, false);
+    let mut out = [0u8; 64];
+    assert!(matches!(
+      minfo_bad.write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    assert_eq!(
+      minfo_ok
+        .write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out)
+        .unwrap(),
+      valid_minfo.len()
+    );
+    assert_eq!(&out[..valid_minfo.len()], valid_minfo);
+    assert!(matches!(
+      rp_bad.write_canonical_rdata_into(emit_form, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    assert!(matches!(
+      naptr_bad.write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    for form in [
+      CanonicalRdataForm::UNICAST_CANONICAL,
+      CanonicalRdataForm::MDNS_FOLDED,
+      emit_form,
+    ] {
+      let written = priv_rr.write_canonical_rdata_into(form, &mut out).unwrap();
+      assert_eq!(&out[..written], private_raw);
+    }
   }
 }
