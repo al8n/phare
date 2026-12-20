@@ -1,0 +1,8 @@
+# The modules allowed to lower `unsafe_code`, one per line:
+#
+#   <crate> <module path>
+#
+# `xtask unsafe-check` fails on any `allow`, `expect` or `warn` of
+# `unsafe_code` that sits on a module this file does not name, and on an entry
+# that no attribute uses. All crates in this workspace forbid `unsafe_code`, so
+# this list is empty.
