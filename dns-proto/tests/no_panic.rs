@@ -224,14 +224,16 @@ no_panic_shim! {
       rdata,
     );
     cp.rollback();
-    let _ = b.push_record_raw_bytes(
-      RecordSection::Answer,
-      qname,
-      ResourceType::A,
-      DnsClass::In.to_u16(),
-      60,
-      rdata,
-    );
+    let _ = b.try_with_checkpoint(|tx| {
+      tx.push_record_raw_bytes(
+        RecordSection::Answer,
+        qname,
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        rdata,
+      )
+    });
     let _ = b.push_record_raw_bytes(
       RecordSection::Additional,
       "",

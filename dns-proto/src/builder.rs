@@ -1,5 +1,5 @@
 //! Bare `no_alloc`-capable DNS wire message encoder ([`MessageBuilder`],
-//! [`WireName`], [`CompressionTable`], [`BuilderCheckpoint`]).
+//! [`WireName`], [`CompressionTable`], [`BuilderCheckpoint`], [`BuilderScope`]).
 
 use crate::{
   class::DnsClass,
@@ -504,7 +504,7 @@ impl<'a, const COMP_N: usize> BuilderCheckpoint<'_, 'a, COMP_N> {
   #[inline]
   pub fn try_with_checkpoint<T, E, F>(&mut self, f: F) -> Result<T, E>
   where
-    F: FnOnce(&mut BuilderCheckpoint<'_, 'a, COMP_N>) -> Result<T, E>,
+    F: FnOnce(&mut BuilderScope<'_, 'a, COMP_N>) -> Result<T, E>,
   {
     self.builder.try_with_checkpoint(f)
   }
@@ -576,6 +576,116 @@ impl<const COMP_N: usize> Drop for BuilderCheckpoint<'_, '_, COMP_N> {
     if !self.committed {
       self.builder.restore_snapshot(self.snapshot);
     }
+  }
+}
+
+/// Non-owning transactional view passed to [`MessageBuilder::try_with_checkpoint`],
+/// [`BuilderCheckpoint::try_with_checkpoint`], and
+/// [`BuilderScope::try_with_checkpoint`] callbacks.
+///
+/// Implements read-only [`Deref`] to [`MessageBuilder`] and forwards write,
+/// policy, and nested checkpoint operations without exposing `&mut MessageBuilder`
+/// or the enclosing rollback guard, so callbacks cannot replace or redirect the
+/// guard controlling the transaction outcome.
+///
+/// [`fmt::Debug`] is redacted and never prints raw output buffer bytes.
+pub struct BuilderScope<'b, 'a, const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
+  builder: &'b mut MessageBuilder<'a, COMP_N>,
+}
+
+impl<const COMP_N: usize> fmt::Debug for BuilderScope<'_, '_, COMP_N> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("BuilderScope")
+      .field("cursor", &self.builder.cursor)
+      .field("section", &self.builder.section)
+      .field("has_opt", &self.builder.has_opt)
+      .finish()
+  }
+}
+
+impl<'a, const COMP_N: usize> BuilderScope<'_, 'a, COMP_N> {
+  /// Mutable reference to the guarded builder's header (restored on rollback).
+  #[inline]
+  pub fn header_mut(&mut self) -> &mut Header {
+    self.builder.header_mut()
+  }
+
+  /// Sets the [`NameCase`] policy inside this scope (restored on rollback).
+  #[inline]
+  pub fn set_name_case(&mut self, case: NameCase) -> &mut Self {
+    self.builder.set_name_case(case);
+    self
+  }
+
+  /// Sets the [`CompressionMode`] policy inside this scope (restored on
+  /// rollback).
+  #[inline]
+  pub fn set_compression_mode(&mut self, mode: CompressionMode) -> &mut Self {
+    self.builder.set_compression_mode(mode);
+    self
+  }
+
+  /// Starts a nested borrow-checked rollback scope over the guarded builder.
+  #[inline]
+  pub fn checkpoint(&mut self) -> BuilderCheckpoint<'_, 'a, COMP_N> {
+    self.builder.checkpoint()
+  }
+
+  /// Runs `f` inside a nested atomic checkpoint scope, committing on `Ok` and
+  /// rolling back automatically on `Err`.
+  #[inline]
+  pub fn try_with_checkpoint<T, E, F>(&mut self, f: F) -> Result<T, E>
+  where
+    F: FnOnce(&mut BuilderScope<'_, 'a, COMP_N>) -> Result<T, E>,
+  {
+    self.builder.try_with_checkpoint(f)
+  }
+
+  /// Appends a Question entry with a standard [`DnsClass`].
+  #[inline]
+  pub fn push_question<N: WireName + ?Sized>(
+    &mut self,
+    name: &N,
+    qtype: ResourceType,
+    qclass: DnsClass,
+  ) -> Result<(), EncodeError> {
+    self.builder.push_question(name, qtype, qclass)
+  }
+
+  /// Appends a Question entry with a raw 16-bit `QCLASS`.
+  #[inline]
+  pub fn push_question_raw<N: WireName + ?Sized>(
+    &mut self,
+    name: &N,
+    qtype: ResourceType,
+    raw_qclass: u16,
+  ) -> Result<(), EncodeError> {
+    self.builder.push_question_raw(name, qtype, raw_qclass)
+  }
+
+  /// Appends a resource record whose `RDATA` is already encoded as raw octets.
+  #[inline]
+  pub fn push_record_raw_bytes<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    raw_rclass: u16,
+    ttl: u32,
+    rdata: &[u8],
+  ) -> Result<(), EncodeError> {
+    self
+      .builder
+      .push_record_raw_bytes(section, name, rtype, raw_rclass, ttl, rdata)
+  }
+}
+
+impl<'a, const COMP_N: usize> Deref for BuilderScope<'_, 'a, COMP_N> {
+  type Target = MessageBuilder<'a, COMP_N>;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.builder
   }
 }
 
@@ -755,12 +865,17 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   #[inline]
   pub fn try_with_checkpoint<T, E, F>(&mut self, f: F) -> Result<T, E>
   where
-    F: FnOnce(&mut BuilderCheckpoint<'_, 'a, COMP_N>) -> Result<T, E>,
+    F: FnOnce(&mut BuilderScope<'_, 'a, COMP_N>) -> Result<T, E>,
   {
-    let mut tx = self.checkpoint();
-    let res = f(&mut tx);
+    let mut guard = self.checkpoint();
+    let res = {
+      let mut scope = BuilderScope {
+        builder: &mut *guard.builder,
+      };
+      f(&mut scope)
+    };
     if res.is_ok() {
-      tx.commit();
+      guard.commit();
     }
     res
   }
@@ -1512,6 +1627,7 @@ mod tests {
     b.push_question("Example.", ResourceType::A, DnsClass::In)
       .unwrap();
     let err: Result<(), &str> = b.try_with_checkpoint(|outer| {
+      debug_probe::assert_withholds_all(outer, b"Example", &["Example"]);
       outer.try_with_checkpoint(|inner| -> Result<(), &str> {
         inner.set_name_case(NameCase::Lowercase);
         inner.set_compression_mode(CompressionMode::None);
