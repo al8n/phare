@@ -8,7 +8,7 @@ use crate::{
   header::Header,
   question::QuestionRef,
   rcode::ResponseCode,
-  record::RecordRef,
+  record::{RecordRef, Tsig, TsigContext},
   rtype::ResourceType,
 };
 use core::{fmt, iter::FusedIterator};
@@ -21,6 +21,15 @@ enum OptLocation {
   At(usize),
   Duplicate,
   WrongSection(Section),
+}
+
+/// Cached location and placement status of a `TSIG` record discovered during
+/// [`MessageView::try_parse`] (RFC 8945 §5.1).
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum TsigLocation {
+  None,
+  ValidAt(u16),
+  Invalid,
 }
 
 /// Single-pass, zero-copy view over a framed DNS wire message (RFC 1035 §4.1).
@@ -40,6 +49,7 @@ pub struct MessageView<'a> {
   additional_start: usize,
   message_end: usize,
   opt: OptLocation,
+  tsig: TsigLocation,
 }
 
 impl fmt::Debug for MessageView<'_> {
@@ -80,11 +90,14 @@ impl<'a> MessageView<'a> {
     let answers_start = cursor;
 
     let mut opt = OptLocation::None;
+    let mut tsig = TsigLocation::None;
 
     for _ in 0..header.answer_count() {
       let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt && opt == OptLocation::None {
         opt = OptLocation::WrongSection(Section::Answer);
+      } else if rr.rtype() == ResourceType::Tsig {
+        tsig = TsigLocation::Invalid;
       }
       cursor = cursor.saturating_add(consumed);
     }
@@ -94,12 +107,15 @@ impl<'a> MessageView<'a> {
       let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt && opt == OptLocation::None {
         opt = OptLocation::WrongSection(Section::Authority);
+      } else if rr.rtype() == ResourceType::Tsig {
+        tsig = TsigLocation::Invalid;
       }
       cursor = cursor.saturating_add(consumed);
     }
     let additional_start = cursor;
 
-    for _ in 0..header.additional_count() {
+    let arcount = header.additional_count();
+    for i in 0..arcount {
       let rr_start = cursor;
       let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt {
@@ -107,6 +123,14 @@ impl<'a> MessageView<'a> {
           OptLocation::None => OptLocation::At(rr_start),
           OptLocation::At(_) => OptLocation::Duplicate,
           other => other,
+        };
+      } else if rr.rtype() == ResourceType::Tsig {
+        let is_last = i.wrapping_add(1) == arcount;
+        #[allow(clippy::cast_possible_truncation)]
+        let rr_start_u16 = rr_start as u16;
+        tsig = match tsig {
+          TsigLocation::None if is_last => TsigLocation::ValidAt(rr_start_u16),
+          _ => TsigLocation::Invalid,
         };
       }
       cursor = cursor.saturating_add(consumed);
@@ -121,6 +145,7 @@ impl<'a> MessageView<'a> {
       additional_start,
       message_end,
       opt,
+      tsig,
     })
   }
 
@@ -147,6 +172,8 @@ impl<'a> MessageView<'a> {
       message: self.message,
       cursor: self.answers_start,
       remaining: self.header.answer_count(),
+      tsig_valid_offset: 0,
+      tsig_valid_context: TsigContext::MessageInvalidPlacement,
     }
   }
 
@@ -157,16 +184,31 @@ impl<'a> MessageView<'a> {
       message: self.message,
       cursor: self.authority_start,
       remaining: self.header.authority_count(),
+      tsig_valid_offset: 0,
+      tsig_valid_context: TsigContext::MessageInvalidPlacement,
     }
   }
 
   /// Zero-copy iterator over the Additional section (`ARCOUNT` entries).
   #[inline]
   pub const fn additional(&self) -> Records<'a> {
+    let (tsig_valid_offset, tsig_valid_context) = match self.tsig {
+      TsigLocation::ValidAt(off) => {
+        let ctx = if self.header.flags().is_response() {
+          TsigContext::MessageValidResponse
+        } else {
+          TsigContext::MessageValidRequest
+        };
+        (off, ctx)
+      }
+      TsigLocation::None | TsigLocation::Invalid => (0, TsigContext::MessageInvalidPlacement),
+    };
     Records {
       message: self.message,
       cursor: self.additional_start,
       remaining: self.header.additional_count(),
+      tsig_valid_offset,
+      tsig_valid_context,
     }
   }
 
@@ -229,6 +271,44 @@ impl<'a> MessageView<'a> {
     };
     Ok(ResponseCode::from_parts(low4, upper8))
   }
+
+  fn tsig_record_and_view(&self) -> Result<Option<(RecordRef<'a>, Tsig<'a>)>, ParseError> {
+    match self.tsig {
+      TsigLocation::None => Ok(None),
+      TsigLocation::Invalid => Err(ParseError::MalformedRdata(ResourceType::Tsig)),
+      TsigLocation::ValidAt(offset) => {
+        let ctx = if self.header.flags().is_response() {
+          TsigContext::MessageValidResponse
+        } else {
+          TsigContext::MessageValidRequest
+        };
+        let (rr, _) = RecordRef::try_parse_in_message_with_tsig_context(
+          self.message,
+          usize::from(offset),
+          ctx,
+        )?;
+        let tsig = rr.parse_tsig()?;
+        Ok(Some((rr, tsig)))
+      }
+    }
+  }
+
+  /// Returns the single validated `TSIG` resource record at the end of the
+  /// Additional section in O(1), enforcing RFC 8945 §4.2 and §5.1 wire rules
+  /// (unique final Additional placement, `ANY` class, zero `TTL`, uncompressed
+  /// `Algorithm Name`, 6-byte `BADTIME` `Other Data`, and `QR`-dependent
+  /// `Error` and `Other Data` constraints).
+  #[inline]
+  pub fn tsig_record(&self) -> Result<Option<RecordRef<'a>>, ParseError> {
+    Ok(self.tsig_record_and_view()?.map(|(rr, _)| rr))
+  }
+
+  /// Returns the parsed [`Tsig`] view from the final Additional record in O(1),
+  /// enforcing RFC 8945 §4.2 and §5.1 wire rules.
+  #[inline]
+  pub fn tsig(&self) -> Result<Option<Tsig<'a>>, ParseError> {
+    Ok(self.tsig_record_and_view()?.map(|(_, tsig)| tsig))
+  }
 }
 
 /// Zero-copy iterator over the Question section of a [`MessageView`].
@@ -287,6 +367,8 @@ pub struct Records<'a> {
   message: &'a [u8],
   cursor: usize,
   remaining: u16,
+  tsig_valid_offset: u16,
+  tsig_valid_context: TsigContext,
 }
 
 impl fmt::Debug for Records<'_> {
@@ -305,7 +387,18 @@ impl<'a> Iterator for Records<'a> {
     if self.remaining == 0 {
       return None;
     }
-    let Ok((rr, consumed)) = RecordRef::try_parse_in_message(self.message, self.cursor) else {
+    let tsig_ctx = if !matches!(
+      self.tsig_valid_context,
+      TsigContext::MessageInvalidPlacement
+    ) && usize::from(self.tsig_valid_offset) == self.cursor
+    {
+      self.tsig_valid_context
+    } else {
+      TsigContext::MessageInvalidPlacement
+    };
+    let Ok((rr, consumed)) =
+      RecordRef::try_parse_in_message_with_tsig_context(self.message, self.cursor, tsig_ctx)
+    else {
       self.remaining = 0;
       return None;
     };

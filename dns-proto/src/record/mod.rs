@@ -4,12 +4,26 @@
 //! ([`CanonicalRdataForm`]).
 
 mod core;
+mod dnssec;
+mod modern;
 mod nsec;
+mod svcb;
 
 pub use self::core::{
   A, Aaaa, Cname, Dname, Hinfo, Mx, Ns, Ptr, Serial, Soa, Srv, Txt, TxtSegments,
 };
+pub use dnssec::{
+  Dnskey, DnskeyWrite, Ds, DsWrite, Nsec3, Nsec3Param, Nsec3ParamWrite, Nsec3Write, Rrsig,
+  RrsigWrite, Tsig, TsigWrite,
+};
+pub use modern::{Caa, CaaWrite, Naptr, NaptrWrite, Sshfp, SshfpWrite, Tlsa, TlsaWrite};
 pub use nsec::{Nsec, NsecTypes, TypeBitmap};
+pub use svcb::{
+  AlpnList, Ipv4Hints, Ipv6Hints, MandatoryKeys, SVC_PARAM_ALPN, SVC_PARAM_DOHPATH, SVC_PARAM_ECH,
+  SVC_PARAM_INVALID, SVC_PARAM_IPV4HINT, SVC_PARAM_IPV6HINT, SVC_PARAM_MANDATORY,
+  SVC_PARAM_NO_DEFAULT_ALPN, SVC_PARAM_PORT, SvcParam, SvcParamWrite, SvcParams, Svcb, SvcbWrite,
+  UnknownSvcParam,
+};
 
 use crate::{
   builder::{MessageBuilder, WireName},
@@ -95,6 +109,20 @@ impl WireName for NameInput<'_> {
   }
 }
 
+/// Enclosing-message placement and direction context for `TSIG` validation on a
+/// [`RecordRef`].
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum TsigContext {
+  /// Standalone `RecordRef::try_parse` with no enclosing message header/sections.
+  Standalone,
+  /// Message-backed record that is not the unique final Additional `TSIG`.
+  MessageInvalidPlacement,
+  /// Unique final Additional `TSIG` inside a DNS request (`QR` clear).
+  MessageValidRequest,
+  /// Unique final Additional `TSIG` inside a DNS response (`QR` set).
+  MessageValidResponse,
+}
+
 /// Zero-copy view of one resource record in Answer, Authority, or Additional
 /// sections (RFC 1035 §4.1.3).
 ///
@@ -108,6 +136,7 @@ pub struct RecordRef<'a> {
   ttl: u32,
   rdata_start: u16,
   rdlength: u16,
+  tsig_context: TsigContext,
 }
 
 impl fmt::Debug for RecordRef<'_> {
@@ -126,7 +155,7 @@ impl<'a> RecordRef<'a> {
   /// Parses one resource record starting at `offset` in `message`, returning
   /// `(RecordRef, bytes_consumed)`.
   pub fn try_parse(message: &'a [u8], offset: usize) -> Result<(Self, usize), ParseError> {
-    Self::try_parse_with_min_target(message, offset, 0)
+    Self::try_parse_with_min_target(message, offset, 0, TsigContext::Standalone)
   }
 
   /// Parses one resource record inside a full DNS message where compression
@@ -135,14 +164,29 @@ impl<'a> RecordRef<'a> {
     message: &'a [u8],
     offset: usize,
   ) -> Result<(Self, usize), ParseError> {
+    Self::try_parse_in_message_with_tsig_context(
+      message,
+      offset,
+      TsigContext::MessageInvalidPlacement,
+    )
+  }
+
+  /// Parses one resource record inside a full DNS message with explicit `TSIG`
+  /// placement and direction context.
+  pub(crate) fn try_parse_in_message_with_tsig_context(
+    message: &'a [u8],
+    offset: usize,
+    tsig_context: TsigContext,
+  ) -> Result<(Self, usize), ParseError> {
     #[allow(clippy::cast_possible_truncation)]
-    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16)
+    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16, tsig_context)
   }
 
   fn try_parse_with_min_target(
     message: &'a [u8],
     offset: usize,
     min_pointer_target: u16,
+    tsig_context: TsigContext,
   ) -> Result<(Self, usize), ParseError> {
     let (name, name_len) = NameRef::try_parse_with_min_target(message, offset, min_pointer_target)?;
     let fixed_start = offset.saturating_add(name_len);
@@ -183,6 +227,7 @@ impl<'a> RecordRef<'a> {
         ttl,
         rdata_start: rdata_start_u16,
         rdlength,
+        tsig_context,
       },
       consumed,
     ))
@@ -245,6 +290,38 @@ impl<'a> RecordRef<'a> {
     matches!(self.mdns_class().class(), DnsClass::In)
   }
 
+  /// Parses and validates a `TSIG` record's wire fields (`CLASS` `ANY`, zero
+  /// `TTL`, valid owner key name, unique final Additional placement when
+  /// message-backed, uncompressed `Algorithm Name`, `BADTIME` 6-byte
+  /// `Other Data`, and `QR`-dependent `Error` and `Other Data` constraints per
+  /// RFC 8945 §4.2 and §5.1).
+  pub(crate) fn parse_tsig(&self) -> Result<Tsig<'a>, ParseError> {
+    if self.raw_rclass != DnsClass::Any.to_u16() || self.ttl != 0 {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    }
+    let start = usize::from(self.rdata_start);
+    let len = usize::from(self.rdlength);
+    match self.tsig_context {
+      TsigContext::MessageInvalidPlacement => Err(ParseError::MalformedRdata(ResourceType::Tsig)),
+      TsigContext::Standalone => {
+        let _ = self.name.validate()?;
+        Tsig::try_parse(self.message, start, len)
+      }
+      TsigContext::MessageValidRequest => {
+        let _ = self.name.validate()?;
+        let tsig = Tsig::try_parse(self.message, start, len)?;
+        tsig.validate_message_direction(false)?;
+        Ok(tsig)
+      }
+      TsigContext::MessageValidResponse => {
+        let _ = self.name.validate()?;
+        let tsig = Tsig::try_parse(self.message, start, len)?;
+        tsig.validate_message_direction(true)?;
+        Ok(tsig)
+      }
+    }
+  }
+
   /// Parses and validates this record's `RDATA` according to [`Self::rtype`]
   /// and [`Self::rclass`].
   ///
@@ -301,6 +378,23 @@ impl<'a> RecordRef<'a> {
         len,
         min_ptr,
       )?)),
+      ResourceType::Svcb if is_in => Ok(Rdata::Svcb(Svcb::try_parse(self.message, start, len)?)),
+      ResourceType::Https if is_in => Ok(Rdata::Https(Svcb::try_parse(self.message, start, len)?)),
+      ResourceType::Caa => Ok(Rdata::Caa(Caa::try_parse(raw)?)),
+      ResourceType::Naptr => Ok(Rdata::Naptr(Naptr::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Tlsa => Ok(Rdata::Tlsa(Tlsa::try_parse(raw)?)),
+      ResourceType::Sshfp => Ok(Rdata::Sshfp(Sshfp::try_parse(raw)?)),
+      ResourceType::Ds => Ok(Rdata::Ds(Ds::try_parse(raw)?)),
+      ResourceType::Rrsig => Ok(Rdata::Rrsig(Rrsig::try_parse(self.message, start, len)?)),
+      ResourceType::Dnskey => Ok(Rdata::Dnskey(Dnskey::try_parse(raw)?)),
+      ResourceType::Nsec3 => Ok(Rdata::Nsec3(Nsec3::try_parse(raw)?)),
+      ResourceType::Nsec3Param => Ok(Rdata::Nsec3Param(Nsec3Param::try_parse(raw)?)),
+      ResourceType::Tsig => Ok(Rdata::Tsig(self.parse_tsig()?)),
       ResourceType::Opt => Ok(Rdata::Opt(OptRef::from_record(*self)?)),
       _ => Ok(Rdata::Other(raw)),
     }
@@ -382,6 +476,44 @@ impl<'a> RecordRef<'a> {
       }
       ResourceType::Hinfo => {
         let _ = Hinfo::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Svcb | ResourceType::Https if is_in => {
+        let start = usize::from(self.rdata_start);
+        let len = usize::from(self.rdlength);
+        let _ = Svcb::try_parse(self.message, start, len)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Caa => {
+        let _ = Caa::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Tlsa => {
+        let _ = Tlsa::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Sshfp => {
+        let _ = Sshfp::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Ds => {
+        let _ = Ds::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Dnskey => {
+        let _ = Dnskey::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Nsec3 => {
+        let _ = Nsec3::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Nsec3Param => {
+        let _ = Nsec3Param::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Tsig => {
+        let _ = self.parse_tsig()?;
         sink.write_slice(raw)
       }
       _ => {
@@ -722,6 +854,30 @@ pub enum Rdata<'a> {
   Dname(Dname<'a>),
   /// Next secure record (`NSEC`, code `47`).
   Nsec(Nsec<'a>),
+  /// Service binding (`SVCB`, code `64`).
+  Svcb(Svcb<'a>),
+  /// HTTPS service binding (`HTTPS`, code `65`).
+  Https(Svcb<'a>),
+  /// Certification Authority Authorization (`CAA`, code `257`).
+  Caa(Caa<'a>),
+  /// Naming Authority Pointer (`NAPTR`, code `35`).
+  Naptr(Naptr<'a>),
+  /// DANE TLS Authentication (`TLSA`, code `52`).
+  Tlsa(Tlsa<'a>),
+  /// SSH Public Key Fingerprint (`SSHFP`, code `44`).
+  Sshfp(Sshfp<'a>),
+  /// Delegation Signer (`DS`, code `43`).
+  Ds(Ds<'a>),
+  /// DNSSEC Signature (`RRSIG`, code `46`).
+  Rrsig(Rrsig<'a>),
+  /// DNSSEC Public Key (`DNSKEY`, code `48`).
+  Dnskey(Dnskey<'a>),
+  /// Hashed Next Secure (`NSEC3`, code `50`).
+  Nsec3(Nsec3<'a>),
+  /// NSEC3 Parameters (`NSEC3PARAM`, code `51`).
+  Nsec3Param(Nsec3Param<'a>),
+  /// Transaction Signature (`TSIG`, code `250`).
+  Tsig(Tsig<'a>),
   /// EDNS0 option pseudo-RR (`OPT`, code `41`).
   Opt(OptRef<'a>),
   /// Uninterpreted or unknown resource record `RDATA` preserved verbatim.
@@ -743,6 +899,18 @@ impl fmt::Debug for Rdata<'_> {
       Self::Srv(v) => fmt::Debug::fmt(v, f),
       Self::Dname(v) => fmt::Debug::fmt(v, f),
       Self::Nsec(v) => fmt::Debug::fmt(v, f),
+      Self::Svcb(v) => fmt::Debug::fmt(v, f),
+      Self::Https(v) => fmt::Debug::fmt(v, f),
+      Self::Caa(v) => fmt::Debug::fmt(v, f),
+      Self::Naptr(v) => fmt::Debug::fmt(v, f),
+      Self::Tlsa(v) => fmt::Debug::fmt(v, f),
+      Self::Sshfp(v) => fmt::Debug::fmt(v, f),
+      Self::Ds(v) => fmt::Debug::fmt(v, f),
+      Self::Rrsig(v) => fmt::Debug::fmt(v, f),
+      Self::Dnskey(v) => fmt::Debug::fmt(v, f),
+      Self::Nsec3(v) => fmt::Debug::fmt(v, f),
+      Self::Nsec3Param(v) => fmt::Debug::fmt(v, f),
+      Self::Tsig(v) => fmt::Debug::fmt(v, f),
       Self::Opt(v) => fmt::Debug::fmt(v, f),
       Self::Other(b) => f.debug_struct("Other").field("len", &b.len()).finish(),
     }
@@ -946,6 +1114,30 @@ pub enum RdataWrite<'a> {
   Dname(NameInput<'a>),
   /// Next secure record (`NSEC`).
   Nsec(NsecWrite<'a>),
+  /// Service binding (`SVCB`).
+  Svcb(SvcbWrite<'a>),
+  /// HTTPS service binding (`HTTPS`).
+  Https(SvcbWrite<'a>),
+  /// Certification Authority Authorization (`CAA`).
+  Caa(CaaWrite<'a>),
+  /// Naming Authority Pointer (`NAPTR`).
+  Naptr(NaptrWrite<'a>),
+  /// DANE TLS Authentication (`TLSA`).
+  Tlsa(TlsaWrite<'a>),
+  /// SSH Public Key Fingerprint (`SSHFP`).
+  Sshfp(SshfpWrite<'a>),
+  /// Delegation Signer (`DS`).
+  Ds(DsWrite<'a>),
+  /// DNSSEC Signature (`RRSIG`).
+  Rrsig(RrsigWrite<'a>),
+  /// DNSSEC Public Key (`DNSKEY`).
+  Dnskey(DnskeyWrite<'a>),
+  /// Hashed Next Secure (`NSEC3`).
+  Nsec3(Nsec3Write<'a>),
+  /// NSEC3 Parameters (`NSEC3PARAM`).
+  Nsec3Param(Nsec3ParamWrite<'a>),
+  /// Transaction Signature (`TSIG`).
+  Tsig(TsigWrite<'a>),
   /// Pre-encoded opaque `RDATA` bytes verbatim.
   Raw(&'a [u8]),
 }
@@ -968,6 +1160,18 @@ impl RdataWrite<'_> {
       Self::Srv(_) => Some(ResourceType::Srv),
       Self::Dname(_) => Some(ResourceType::Dname),
       Self::Nsec(_) => Some(ResourceType::Nsec),
+      Self::Svcb(_) => Some(ResourceType::Svcb),
+      Self::Https(_) => Some(ResourceType::Https),
+      Self::Caa(_) => Some(ResourceType::Caa),
+      Self::Naptr(_) => Some(ResourceType::Naptr),
+      Self::Tlsa(_) => Some(ResourceType::Tlsa),
+      Self::Sshfp(_) => Some(ResourceType::Sshfp),
+      Self::Ds(_) => Some(ResourceType::Ds),
+      Self::Rrsig(_) => Some(ResourceType::Rrsig),
+      Self::Dnskey(_) => Some(ResourceType::Dnskey),
+      Self::Nsec3(_) => Some(ResourceType::Nsec3),
+      Self::Nsec3Param(_) => Some(ResourceType::Nsec3Param),
+      Self::Tsig(_) => Some(ResourceType::Tsig),
       Self::Raw(_) => None,
     }
   }
@@ -976,7 +1180,10 @@ impl RdataWrite<'_> {
   /// (`IN`) class (allowing mDNS bit-15 Cache-Flush on `IN`).
   #[inline]
   pub(crate) const fn requires_in_class(&self) -> bool {
-    matches!(self, Self::A(_) | Self::Aaaa(_))
+    matches!(
+      self,
+      Self::A(_) | Self::Aaaa(_) | Self::Svcb(_) | Self::Https(_)
+    )
   }
 }
 
@@ -995,6 +1202,18 @@ impl fmt::Debug for RdataWrite<'_> {
       Self::Srv(v) => fmt::Debug::fmt(v, f),
       Self::Dname(v) => f.debug_tuple("Dname").field(v).finish(),
       Self::Nsec(v) => fmt::Debug::fmt(v, f),
+      Self::Svcb(v) => fmt::Debug::fmt(v, f),
+      Self::Https(v) => fmt::Debug::fmt(v, f),
+      Self::Caa(v) => fmt::Debug::fmt(v, f),
+      Self::Naptr(v) => fmt::Debug::fmt(v, f),
+      Self::Tlsa(v) => fmt::Debug::fmt(v, f),
+      Self::Sshfp(v) => fmt::Debug::fmt(v, f),
+      Self::Ds(v) => fmt::Debug::fmt(v, f),
+      Self::Rrsig(v) => fmt::Debug::fmt(v, f),
+      Self::Dnskey(v) => fmt::Debug::fmt(v, f),
+      Self::Nsec3(v) => fmt::Debug::fmt(v, f),
+      Self::Nsec3Param(v) => fmt::Debug::fmt(v, f),
+      Self::Tsig(v) => fmt::Debug::fmt(v, f),
       Self::Raw(b) => f.debug_struct("Raw").field("len", &b.len()).finish(),
     }
   }
@@ -1075,6 +1294,38 @@ pub(crate) fn encode_rdata_write<const COMP_N: usize>(
       builder.write_name(&nsec.next_domain, allow_rdata_name_compress)?;
       nsec::encode_type_bitmap(nsec.types, |chunk| builder.write_slice(chunk))
     }
+    RdataWrite::Svcb(svcb) | RdataWrite::Https(svcb) => svcb::encode_svcb_write(builder, svcb),
+    RdataWrite::Caa(caa) => modern::encode_caa_write(builder, caa),
+    RdataWrite::Naptr(naptr) => modern::encode_naptr_write(builder, naptr),
+    RdataWrite::Tlsa(tlsa) => {
+      builder.write_slice(&[tlsa.cert_usage(), tlsa.selector(), tlsa.matching_type()])?;
+      builder.write_slice(tlsa.cert_assoc_data())
+    }
+    RdataWrite::Sshfp(sshfp) => {
+      builder.write_slice(&[sshfp.algorithm(), sshfp.fp_type()])?;
+      builder.write_slice(sshfp.fingerprint())
+    }
+    RdataWrite::Ds(ds) => {
+      let [k0, k1] = ds.key_tag().to_be_bytes();
+      builder.write_slice(&[k0, k1, ds.algorithm(), ds.digest_type()])?;
+      builder.write_slice(ds.digest())
+    }
+    RdataWrite::Rrsig(rrsig) => dnssec::encode_rrsig_write(builder, rrsig),
+    RdataWrite::Dnskey(key) => {
+      let [f0, f1] = key.flags().to_be_bytes();
+      builder.write_slice(&[f0, f1, key.protocol(), key.algorithm()])?;
+      builder.write_slice(key.public_key())
+    }
+    RdataWrite::Nsec3(n3) => dnssec::encode_nsec3_write(builder, n3),
+    RdataWrite::Nsec3Param(p) => {
+      let Ok(salt_len) = u8::try_from(p.salt().len()) else {
+        return Err(EncodeError::InvalidRdata(ResourceType::Nsec3Param));
+      };
+      let [i0, i1] = p.iterations().to_be_bytes();
+      builder.write_slice(&[p.hash_algorithm(), p.flags(), i0, i1, salt_len])?;
+      builder.write_slice(p.salt())
+    }
+    RdataWrite::Tsig(tsig) => dnssec::encode_tsig_write(builder, tsig),
     RdataWrite::Raw(bytes) => builder.write_slice(bytes),
   }
 }
@@ -2018,5 +2269,128 @@ mod tests {
       rr_mdns_aaaa.rdata_view().unwrap(),
       Rdata::Aaaa(a) if a.addr() == Ipv6Addr::LOCALHOST
     ));
+  }
+
+  #[test]
+  fn modern_and_dnssec_class_canonical_and_builder_guards() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(11)).unwrap();
+
+    // Non-IN typed SVCB/HTTPS rejected; AliasMode with non-empty params rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "svc.example.",
+        ResourceType::Svcb,
+        DnsClass::Ch,
+        60,
+        &RdataWrite::Svcb(SvcbWrite::alias("target.example.".into())),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Svcb))
+    );
+    assert!(matches!(
+      b.push_record(
+        RecordSection::Answer,
+        "svc.example.",
+        ResourceType::Https,
+        DnsClass::In,
+        60,
+        &RdataWrite::Https(SvcbWrite::new(
+          0,
+          "target.example.".into(),
+          &[SvcParamWrite::Port(443)],
+        )),
+      ),
+      Err(EncodeError::InvalidSvcParam(d))
+        if d.reason() == crate::error::SvcParamErrorReason::InvalidValue
+    ));
+    // Over-long CAA tag reports TagTooLong, and CaaWrite Debug is bounded/redacted.
+    let long_tag_bytes = [b'a'; 256];
+    let long_tag = ::core::str::from_utf8(&long_tag_bytes).unwrap();
+    let cw = CaaWrite::new(true, long_tag, b"ca");
+    let dbg = debug_probe::Rendered::new(format_args!("{cw:?}"));
+    assert_eq!(
+      dbg.as_str(),
+      "CaaWrite { critical: true, tag_len: 256, value_len: 2 }"
+    );
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "caa.example.",
+        ResourceType::Caa,
+        DnsClass::In,
+        60,
+        &RdataWrite::Caa(cw),
+      ),
+      Err(EncodeError::InvalidCaa(
+        crate::error::CaaErrorReason::TagTooLong
+      ))
+    );
+
+    // Non-IN raw SVCB is preserved as Other and verbatim in canonical output;
+    // malformed IN HTTPS (compressed target) is rejected in canonical output.
+    let ch_svcb = b"\x00\x01\xC0\x00";
+    b.push_record(
+      RecordSection::Answer,
+      "ch.example.",
+      ResourceType::Svcb,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_svcb),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "bad-https.example.",
+      ResourceType::Https,
+      DnsClass::In,
+      60,
+      &RdataWrite::Raw(&[0x00, 0x01, 0xC0, 0x0C]),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "bad-naptr.example.",
+      ResourceType::Naptr,
+      DnsClass::In,
+      60,
+      &RdataWrite::Raw(&[0x00, 0x0A, 0x00, 0x14, 0x00, 0x00, 0x00, 0xC0, 0x00]),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let rr_ch_svcb = ans.next().unwrap();
+    let rr_bad_https = ans.next().unwrap();
+    let rr_bad_naptr = ans.next().unwrap();
+
+    assert!(matches!(
+      rr_ch_svcb.rdata_view().unwrap(),
+      Rdata::Other(raw) if raw == ch_svcb
+    ));
+    let mut out = [0u8; 64];
+    let wn = rr_ch_svcb
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..wn], ch_svcb);
+
+    assert!(matches!(
+      rr_bad_https.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    let Rdata::Naptr(naptr) = rr_bad_naptr.rdata_view().unwrap() else {
+      panic!("expected NAPTR");
+    };
+    assert_eq!(
+      naptr.replacement().validate(),
+      Err(ParseError::PointerIntoHeader(0))
+    );
+    assert_eq!(
+      rr_bad_naptr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::PointerIntoHeader(0)))
+    );
   }
 }

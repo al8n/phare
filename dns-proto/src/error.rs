@@ -451,6 +451,8 @@ pub enum CaaErrorReason {
   Truncated,
   /// Tag length was `0`.
   EmptyTag,
+  /// Tag length exceeded 255 octets.
+  TagTooLong,
   /// Tag contained a byte outside ASCII alphanumeric `a-zA-Z0-9`.
   InvalidTagByte,
 }
@@ -460,6 +462,7 @@ impl fmt::Display for CaaErrorReason {
     match self {
       Self::Truncated => f.write_str("truncated CAA RDATA"),
       Self::EmptyTag => f.write_str("empty CAA tag"),
+      Self::TagTooLong => f.write_str("CAA tag length exceeds 255 bytes"),
       Self::InvalidTagByte => f.write_str("non-alphanumeric ASCII byte in CAA tag"),
     }
   }

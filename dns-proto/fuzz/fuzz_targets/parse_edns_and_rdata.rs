@@ -1,8 +1,6 @@
 #![no_main]
 
-use dns_proto::{
-  CanonicalRdataForm, EdnsOption, MessageView, Rdata, TypeBitmap,
-};
+use dns_proto::{CanonicalRdataForm, EdnsOption, MessageView, Rdata, SvcParam, TypeBitmap};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -66,6 +64,35 @@ fuzz_target!(|data: &[u8]| {
         }
         Rdata::Srv(srv) => {
           let _ = srv.target().validate();
+        }
+        Rdata::Svcb(svcb) | Rdata::Https(svcb) => {
+          let _ = svcb.target().validate();
+          for param in svcb.params() {
+            match param {
+              SvcParam::Mandatory(keys) => for _ in keys {},
+              SvcParam::Alpn(ids) => for _ in ids {},
+              SvcParam::Ipv4Hint(addrs) => for _ in addrs {},
+              SvcParam::Ipv6Hint(addrs) => for _ in addrs {},
+              _ => {}
+            }
+          }
+        }
+        Rdata::Naptr(naptr) => {
+          let _ = naptr.replacement().validate();
+        }
+        Rdata::Rrsig(rrsig) => {
+          let _ = rrsig.signer_name().validate();
+        }
+        Rdata::Dnskey(key) => {
+          let _ = key.key_tag();
+        }
+        Rdata::Nsec3(nsec3) => {
+          for rt in nsec3.type_bitmap().types() {
+            assert!(nsec3.type_bitmap().contains(rt));
+          }
+        }
+        Rdata::Tsig(tsig) => {
+          let _ = tsig.algorithm_name().validate();
         }
         _ => {}
       }

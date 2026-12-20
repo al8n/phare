@@ -25,12 +25,14 @@ use core::{
   net::{Ipv4Addr, Ipv6Addr},
 };
 use dns_proto::{
-  __no_panic_internals as internal, CanonicalRdataForm, ClientSubnet, CompressionMode,
-  CompressionProfile, DnsClass, DnsCookie, ECS_FAMILY_IPV4, EdeCode, EdnsOption, EdnsOptionWrite,
-  ExtendedDnsError, Flags, FrameStatus, Header, HinfoWrite, KeepaliveTimeout, MdnsClass,
-  MessageBuilder, MessageView, MxWrite, NameCase, NameRef, NsecWrite, Opcode, OptWrite, RawLabels,
-  Rdata, RdataCompression, RdataWrite, RecordSection, ResourceType, ResponseCode, Serial, SoaWrite,
-  SrvWrite, TcpFrame, TxtWrite, TypeBitmap,
+  __no_panic_internals as internal, CaaWrite, CanonicalRdataForm, ClientSubnet, CompressionMode,
+  CompressionProfile, DnsClass, DnsCookie, Dnskey, DnskeyWrite, DsWrite, ECS_FAMILY_IPV4, EdeCode,
+  EdnsOption, EdnsOptionWrite, ExtendedDnsError, Flags, FrameStatus, Header, HinfoWrite,
+  KeepaliveTimeout, MdnsClass, MessageBuilder, MessageView, MxWrite, NameCase, NameRef, NaptrWrite,
+  Nsec3ParamWrite, Nsec3Write, NsecWrite, Opcode, OptWrite, RawLabels, Rdata, RdataCompression,
+  RdataWrite, RecordSection, ResourceType, ResponseCode, RrsigWrite, Serial, SoaWrite, SrvWrite,
+  SshfpWrite, SvcParam, SvcParamWrite, SvcbWrite, TcpFrame, TlsaWrite, TsigWrite, TxtWrite,
+  TypeBitmap, UnknownSvcParam,
 };
 
 struct FixedFmt<'a> {
@@ -199,6 +201,12 @@ no_panic_shim! {
     }
     if let Ok(Some(opt)) = view.opt_record() {
       acc = acc.wrapping_add(opt.rdata().len());
+    }
+    if let Ok(Some(tsig_rr)) = view.tsig_record() {
+      acc = acc.wrapping_add(tsig_rr.rdata().len());
+    }
+    if let Ok(Some(tsig)) = view.tsig() {
+      acc = acc.wrapping_add(tsig.mac().len());
     }
     acc
   }
@@ -440,6 +448,256 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over RFC 9460/9461 `SVCB`/`HTTPS` parsing, O(1)-stack `SvcParams`
+  /// validation/iteration, and `SvcbWrite` encoding.
+  fn shim_svcb_parse_and_encode(
+    input: &[u8],
+    out: &mut [u8],
+    alpn: &[u8],
+    ech: &[u8],
+    dohpath: &str,
+    unk_key: u16,
+    unk_val: &[u8],
+  ) -> usize {
+    let mut acc = 0usize;
+    if let Ok(view) = MessageView::try_parse(input) {
+      for rr in view.answers() {
+        if let Ok(Rdata::Svcb(s) | Rdata::Https(s)) = rr.rdata_view() {
+          acc = acc
+            .wrapping_add(usize::from(s.priority()))
+            .wrapping_add(s.params_raw().len());
+          for param in s.params() {
+            match param {
+              SvcParam::Mandatory(keys) => {
+                for k in keys {
+                  acc = acc.wrapping_add(usize::from(k));
+                }
+              }
+              SvcParam::Alpn(ids) => {
+                for id in ids {
+                  acc = acc.wrapping_add(id.len());
+                }
+              }
+              SvcParam::NoDefaultAlpn => acc = acc.wrapping_add(2),
+              SvcParam::Port(p) => acc = acc.wrapping_add(usize::from(p)),
+              SvcParam::Ipv4Hint(addrs) => {
+                for a in addrs {
+                  acc = acc.wrapping_add(usize::from(a.octets()[0]));
+                }
+              }
+              SvcParam::Ech(b) => acc = acc.wrapping_add(b.len()),
+              SvcParam::Ipv6Hint(addrs) => {
+                for a in addrs {
+                  acc = acc.wrapping_add(usize::from(a.octets()[0]));
+                }
+              }
+              SvcParam::DohPath(p) => acc = acc.wrapping_add(p.len()),
+              SvcParam::Unknown(u) => {
+                acc = acc
+                  .wrapping_add(usize::from(u.key()))
+                  .wrapping_add(u.value().len());
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+    if let Ok(mut b) = MessageBuilder::<8>::try_new(out, Header::query(0x6465)) {
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "alias.example.",
+        ResourceType::Svcb,
+        DnsClass::In,
+        60,
+        &RdataWrite::Svcb(SvcbWrite::alias("target.example.".into())),
+      );
+      let alpns = [alpn];
+      let v4s = [Ipv4Addr::LOCALHOST];
+      let v6s = [Ipv6Addr::LOCALHOST];
+      let params = [
+        SvcParamWrite::Mandatory(&[1, 3]),
+        SvcParamWrite::Alpn(&alpns),
+        SvcParamWrite::NoDefaultAlpn,
+        SvcParamWrite::Port(443),
+        SvcParamWrite::Ipv4Hint(&v4s),
+        SvcParamWrite::Ech(ech),
+        SvcParamWrite::Ipv6Hint(&v6s),
+        SvcParamWrite::DohPath(dohpath),
+        SvcParamWrite::Unknown(UnknownSvcParam::new(unk_key, unk_val)),
+      ];
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "svc.example.",
+        ResourceType::Https,
+        DnsClass::In,
+        60,
+        &RdataWrite::Https(SvcbWrite::new(1, ".".into(), &params)),
+      );
+      acc = acc.wrapping_add(b.finish().unwrap_or(0));
+    }
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over modern (`CAA`, `NAPTR`, `TLSA`, `SSHFP`) and DNSSEC/TSIG
+  /// (`DS`, `RRSIG`, `DNSKEY` + `key_tag`, `NSEC3`, `NSEC3PARAM`, `TSIG`)
+  /// parsing and bare `no_alloc` encoding.
+  fn shim_modern_and_dnssec_rdata(
+    input: &[u8],
+    out: &mut [u8],
+    tag: &str,
+    val: &[u8],
+    key_bytes: &[u8],
+    types: &[ResourceType],
+  ) -> usize {
+    let mut acc = usize::from(Dnskey::new(256, 3, 1, key_bytes).key_tag().unwrap_or(0));
+    if let Ok(view) = MessageView::try_parse(input) {
+      for rr in view.answers().chain(view.additional()) {
+        match rr.rdata_view() {
+          Ok(Rdata::Caa(c)) => acc = acc.wrapping_add(c.tag().len()).wrapping_add(c.value().len()),
+          Ok(Rdata::Naptr(n)) => {
+            acc = acc
+              .wrapping_add(usize::from(n.order()))
+              .wrapping_add(n.flags().len())
+              .wrapping_add(n.replacement().validate().unwrap_or(0));
+          }
+          Ok(Rdata::Tlsa(t)) => acc = acc.wrapping_add(t.cert_assoc_data().len()),
+          Ok(Rdata::Sshfp(s)) => acc = acc.wrapping_add(s.fingerprint().len()),
+          Ok(Rdata::Ds(d)) => acc = acc.wrapping_add(usize::from(d.key_tag())).wrapping_add(d.digest().len()),
+          Ok(Rdata::Rrsig(r)) => {
+            acc = acc
+              .wrapping_add(usize::from(r.key_tag()))
+              .wrapping_add(r.signature().len());
+          }
+          Ok(Rdata::Dnskey(k)) => acc = acc.wrapping_add(usize::from(k.key_tag().unwrap_or(0))),
+          Ok(Rdata::Nsec3(n)) => {
+            acc = acc.wrapping_add(usize::from(n.type_bitmap().contains(ResourceType::A)));
+          }
+          Ok(Rdata::Nsec3Param(p)) => acc = acc.wrapping_add(p.salt().len()),
+          Ok(Rdata::Tsig(t)) => {
+            acc = acc
+              .wrapping_add(usize::from(t.error().to_u16()))
+              .wrapping_add(t.mac().len());
+          }
+          Ok(_) | Err(_) => {}
+        }
+      }
+    }
+    if let Ok(mut b) = MessageBuilder::<16>::try_new(out, Header::query(0x7777)) {
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Caa,
+        DnsClass::In,
+        60,
+        &RdataWrite::Caa(CaaWrite::new(true, tag, val)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Naptr,
+        DnsClass::In,
+        60,
+        &RdataWrite::Naptr(NaptrWrite::new(
+          100,
+          10,
+          b"u",
+          b"E2U+sip",
+          b"",
+          "sip.example.".into(),
+        )),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Tlsa,
+        DnsClass::In,
+        60,
+        &RdataWrite::Tlsa(TlsaWrite::new(3, 1, 1, val)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Sshfp,
+        DnsClass::In,
+        60,
+        &RdataWrite::Sshfp(SshfpWrite::new(4, 2, val)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Ds,
+        DnsClass::In,
+        60,
+        &RdataWrite::Ds(DsWrite::new(12345, 13, 2, val)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Rrsig,
+        DnsClass::In,
+        60,
+        &RdataWrite::Rrsig(RrsigWrite::new(
+          ResourceType::A,
+          13,
+          2,
+          300,
+          1_800_000_000,
+          1_700_000_000,
+          12345,
+          "example.".into(),
+          val,
+        )),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Dnskey,
+        DnsClass::In,
+        60,
+        &RdataWrite::Dnskey(DnskeyWrite::new(257, 3, 13, key_bytes)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Nsec3,
+        DnsClass::In,
+        60,
+        &RdataWrite::Nsec3(Nsec3Write::new(1, 0, 0, val, val, types)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "example.",
+        ResourceType::Nsec3Param,
+        DnsClass::In,
+        60,
+        &RdataWrite::Nsec3Param(Nsec3ParamWrite::new(1, 0, 0, val)),
+      );
+      let _ = b.push_record(
+        RecordSection::Additional,
+        "tsig.example.",
+        ResourceType::Tsig,
+        DnsClass::Any,
+        0,
+        &RdataWrite::Tsig(TsigWrite::new(
+          "hmac-sha256.".into(),
+          1_700_000_000,
+          300,
+          val,
+          0x7777,
+          ResponseCode::NoError,
+          &[],
+        )),
+      );
+      acc = acc.wrapping_add(b.finish().unwrap_or(0));
+    }
+    acc
+  }
+}
+
 #[test]
 fn wire_primitives_names_messages_and_builder_are_panic_free() {
   let wire = Header::query(0x1234).with_question_count(1).to_bytes();
@@ -571,6 +829,52 @@ fn wire_primitives_names_messages_and_builder_are_panic_free() {
       ) > 0
     );
   }
+
+  let mut svcb_out = [0u8; 512];
+  let svcb_len = black_box(shim_svcb_parse_and_encode(
+    black_box(&[]),
+    black_box(svcb_out.as_mut_slice()),
+    black_box(b"h2"),
+    black_box(&[0xde, 0xad, 0xbe, 0xef]),
+    black_box("/dns-query{?dns}"),
+    black_box(667),
+    black_box(b"hello"),
+  ));
+  assert!(svcb_len > 12 && svcb_len <= svcb_out.len());
+  let mut svcb_out2 = [0u8; 512];
+  assert!(
+    shim_svcb_parse_and_encode(
+      black_box(&svcb_out[..svcb_len]),
+      black_box(svcb_out2.as_mut_slice()),
+      black_box(b"h3"),
+      black_box(&[1, 2, 3, 4]),
+      black_box("/dns-query{?dns}"),
+      black_box(667),
+      black_box(b"v"),
+    ) > svcb_len
+  );
+
+  let mut sec_out = [0u8; 1024];
+  let sec_acc = black_box(shim_modern_and_dnssec_rdata(
+    black_box(&[]),
+    black_box(sec_out.as_mut_slice()),
+    black_box("issue"),
+    black_box(b"ca.example"),
+    black_box(&[1, 2, 3, 4]),
+    black_box(nsec_types.as_slice()),
+  ));
+  assert!(sec_acc > 12);
+  let mut sec_out2 = [0u8; 1024];
+  assert!(
+    shim_modern_and_dnssec_rdata(
+      black_box(sec_out.as_slice()),
+      black_box(sec_out2.as_mut_slice()),
+      black_box("issuewild"),
+      black_box(b"ca.example"),
+      black_box(&[1, 2, 3, 4]),
+      black_box(nsec_types.as_slice()),
+    ) > sec_acc
+  );
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────
