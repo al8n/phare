@@ -417,47 +417,58 @@ impl<'a> NameRef<'a> {
 
   /// Expands this domain name into uncompressed wire format inside `out`,
   /// applying `case` and returning total bytes written (`1..=255`).
+  ///
+  /// When `out` is too small, continues counting the full expanded length so
+  /// [`CanonicalRdataError::BufferTooSmall`] reports the exact required
+  /// capacity in one attempt.
   pub fn write_wire_into(
     &self,
     out: &mut [u8],
     case: NameCase,
   ) -> Result<usize, CanonicalRdataError> {
     let mut cursor = 0usize;
+    let mut overflow = false;
     for label in self.labels() {
       let label = label?;
       let len = label.len();
       let Some(body_start) = cursor.checked_add(1) else {
-        return Err(CanonicalRdataError::BufferTooSmall(
-          BufferTooSmallDetail::new(usize::MAX, out.len()),
-        ));
+        overflow = true;
+        cursor = usize::MAX;
+        continue;
       };
       let Some(end) = body_start.checked_add(len) else {
-        return Err(CanonicalRdataError::BufferTooSmall(
-          BufferTooSmallDetail::new(usize::MAX, out.len()),
-        ));
+        overflow = true;
+        cursor = usize::MAX;
+        continue;
       };
-      if end > out.len() {
-        return Err(CanonicalRdataError::BufferTooSmall(
-          BufferTooSmallDetail::new(end.saturating_add(1), out.len()),
-        ));
-      }
-      if let Some(len_slot) = out.get_mut(cursor) {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-          *len_slot = len as u8;
-        }
-      }
-      if let Some(dst) = out.get_mut(body_start..end)
-        && dst.len() == label.len()
-      {
-        dst.copy_from_slice(label);
-        if case == NameCase::Lowercase {
-          swar::make_ascii_lowercase(dst);
+      if !overflow {
+        if end > out.len() {
+          overflow = true;
+        } else {
+          if let Some(len_slot) = out.get_mut(cursor) {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+              *len_slot = len as u8;
+            }
+          }
+          if let Some(dst) = out.get_mut(body_start..end)
+            && dst.len() == label.len()
+          {
+            dst.copy_from_slice(label);
+            if case == NameCase::Lowercase {
+              swar::make_ascii_lowercase(dst);
+            }
+          }
         }
       }
       cursor = end;
     }
     let final_len = cursor.saturating_add(1);
+    if overflow {
+      return Err(CanonicalRdataError::BufferTooSmall(
+        BufferTooSmallDetail::new(final_len, out.len()),
+      ));
+    }
     let Some(root_slot) = out.get_mut(cursor) else {
       return Err(CanonicalRdataError::BufferTooSmall(
         BufferTooSmallDetail::new(final_len, out.len()),
@@ -962,7 +973,7 @@ mod tests {
     let mut small = [0u8; 5];
     assert!(matches!(
       ex.write_wire_into(&mut small, NameCase::Preserve),
-      Err(CanonicalRdataError::BufferTooSmall(_))
+      Err(CanonicalRdataError::BufferTooSmall(d)) if d.needed() == 13 && d.have() == 5
     ));
   }
 

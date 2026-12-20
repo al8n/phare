@@ -257,23 +257,38 @@ impl<'a> RecordRef<'a> {
     form: CanonicalRdataForm,
     out: &mut [u8],
   ) -> Result<usize, CanonicalRdataError> {
-    let mut sink = SliceSink { buf: out, len: 0 };
+    let mut sink = SliceSink {
+      buf: out,
+      len: 0,
+      overflow: false,
+    };
     self.write_canonical_rdata_sink(form, &mut sink)?;
+    if sink.overflow {
+      return Err(CanonicalRdataError::BufferTooSmall(
+        BufferTooSmallDetail::new(sink.len, out.len()),
+      ));
+    }
     Ok(sink.len)
   }
 
   cfg_heap! {
     /// Expands this record's `RDATA` into self-contained canonical wire form,
     /// appending to `out`.
+    ///
+    /// Leaves `out` unchanged on parse error.
     pub fn write_canonical_rdata_vec(
       &self,
       form: CanonicalRdataForm,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<(), ParseError> {
+      let start_len = out.len();
       let mut sink = VecSink { out };
       match self.write_canonical_rdata_sink(form, &mut sink) {
         Ok(()) => Ok(()),
-        Err(CanonicalRdataError::Parse(err)) => Err(err),
+        Err(CanonicalRdataError::Parse(err)) => {
+          out.truncate(start_len);
+          Err(err)
+        }
         Err(CanonicalRdataError::BufferTooSmall(_)) => Ok(()),
       }
     }
@@ -351,14 +366,10 @@ impl<'a> RecordRef<'a> {
                 )));
               }
             }
-            ResourceType::Ns
-            | ResourceType::Cname
-            | ResourceType::Ptr
-            | ResourceType::Dname
-            | ResourceType::Mx
-            | ResourceType::Srv
-              if !rem.is_empty() =>
-            {
+            // SIG (signature tail) and NXT (legacy bitmap tail) carry variable trailing fields.
+            ResourceType::Sig | ResourceType::Nxt => {}
+            // All other recognized LeadNames layouts end immediately after their names.
+            _ if !rem.is_empty() => {
               return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
                 TrailingRdataDetail::new(cursor.saturating_sub(rdata_start), rdlen),
               )));
@@ -417,23 +428,25 @@ trait CanonicalSink {
 struct SliceSink<'a> {
   buf: &'a mut [u8],
   len: usize,
+  overflow: bool,
 }
 
 impl CanonicalSink for SliceSink<'_> {
   #[inline]
   fn write_slice(&mut self, bytes: &[u8]) -> Result<(), CanonicalRdataError> {
     let Some(end) = self.len.checked_add(bytes.len()) else {
-      return Err(CanonicalRdataError::BufferTooSmall(
-        BufferTooSmallDetail::new(usize::MAX, self.buf.len()),
-      ));
+      self.len = usize::MAX;
+      self.overflow = true;
+      return Ok(());
     };
-    let Some(dst) = self.buf.get_mut(self.len..end) else {
-      return Err(CanonicalRdataError::BufferTooSmall(
-        BufferTooSmallDetail::new(end, self.buf.len()),
-      ));
-    };
-    if dst.len() == bytes.len() {
-      dst.copy_from_slice(bytes);
+    if !self.overflow {
+      if let Some(dst) = self.buf.get_mut(self.len..end) {
+        if dst.len() == bytes.len() {
+          dst.copy_from_slice(bytes);
+        }
+      } else {
+        self.overflow = true;
+      }
     }
     self.len = end;
     Ok(())
@@ -722,10 +735,22 @@ impl<'a> SrvWrite<'a> {
 }
 
 /// Builder input for an `NSEC` resource record.
-#[derive(Debug, Copy, Clone)]
+///
+/// [`fmt::Debug`] is bounded and redacted, reporting only `next_domain`
+/// metadata and `types_len`.
+#[derive(Copy, Clone)]
 pub struct NsecWrite<'a> {
   next_domain: NameInput<'a>,
   types: &'a [ResourceType],
+}
+
+impl fmt::Debug for NsecWrite<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NsecWrite")
+      .field("next_domain", &self.next_domain)
+      .field("types_len", &self.types.len())
+      .finish()
+  }
 }
 
 impl<'a> NsecWrite<'a> {
@@ -770,6 +795,29 @@ pub enum RdataWrite<'a> {
   Nsec(NsecWrite<'a>),
   /// Pre-encoded opaque `RDATA` bytes verbatim.
   Raw(&'a [u8]),
+}
+
+impl RdataWrite<'_> {
+  /// Returns the normalized [`ResourceType`] required for this typed variant,
+  /// or `None` for [`Self::Raw`].
+  #[inline]
+  pub(crate) const fn expected_rtype(&self) -> Option<ResourceType> {
+    match self {
+      Self::A(_) => Some(ResourceType::A),
+      Self::Aaaa(_) => Some(ResourceType::Aaaa),
+      Self::Ns(_) => Some(ResourceType::Ns),
+      Self::Cname(_) => Some(ResourceType::Cname),
+      Self::Soa(_) => Some(ResourceType::Soa),
+      Self::Ptr(_) => Some(ResourceType::Ptr),
+      Self::Hinfo(_) => Some(ResourceType::Hinfo),
+      Self::Mx(_) => Some(ResourceType::Mx),
+      Self::Txt(_) => Some(ResourceType::Txt),
+      Self::Srv(_) => Some(ResourceType::Srv),
+      Self::Dname(_) => Some(ResourceType::Dname),
+      Self::Nsec(_) => Some(ResourceType::Nsec),
+      Self::Raw(_) => None,
+    }
+  }
 }
 
 impl fmt::Debug for RdataWrite<'_> {
@@ -1171,5 +1219,106 @@ mod tests {
       panic!("expected SRV");
     };
     assert!(m_srv.target().as_uncompressed_wire().is_none());
+  }
+
+  #[test]
+  fn typed_builder_rejects_mismatched_rdata_and_canonical_reports_exact_size_and_trailing() {
+    // Mismatched ResourceType vs typed RdataWrite variant must fail before writing.
+    let mut out = [0u8; 128];
+    let mut b = MessageBuilder::<8>::try_new(&mut out, Header::query(42)).unwrap();
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::A,
+        DnsClass::In,
+        60,
+        &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::A))
+    );
+    assert_eq!(b.len(), 12);
+    assert_eq!(b.header().answer_count(), 0);
+
+    // Explicit Raw remains allowed for any non-OPT type, and Unknown(1) normalizes to A.
+    b.push_record(
+      RecordSection::Answer,
+      "a.example.",
+      ResourceType::Unknown(1),
+      DnsClass::In,
+      60,
+      &RdataWrite::A(Ipv4Addr::LOCALHOST),
+    )
+    .unwrap();
+    assert_eq!(b.header().answer_count(), 1);
+
+    // NsecWrite Debug must stay bounded regardless of slice length.
+    let many = [ResourceType::A; 1024];
+    let nw = NsecWrite::new("secret.example.".into(), &many);
+    let dbg_str = crate::debug_probe::Rendered::new(format_args!("{nw:?}"));
+    assert!(dbg_str.as_str().contains("types_len: 1024"));
+    assert!(!dbg_str.as_str().contains("secret"));
+
+    // Fixed-layout LeadNames (e.g. RP = 17, MINFO = 14, AFSDB = 18, RT = 21, KX = 36, PX = 26)
+    // must reject trailing bytes under canonicalization.
+    let mut rp_msg = [0u8; 64];
+    let mut rb = MessageBuilder::<8>::try_new(&mut rp_msg, Header::query(1)).unwrap();
+    rb.push_record_raw_bytes(
+      RecordSection::Answer,
+      "rp.example.",
+      ResourceType::Rp,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0xFF],
+    )
+    .unwrap();
+    let rn = rb.finish().unwrap();
+    let rview = MessageView::try_parse(&rp_msg[..rn]).unwrap();
+    let rp_rr = rview.answers().next().unwrap();
+    let mut canon_buf = [0u8; 32];
+    assert!(matches!(
+      rp_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut canon_buf),
+      Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(_)))
+    ));
+    assert!(matches!(
+      rp_rr.write_canonical_rdata_into(CanonicalRdataForm::MDNS_AS_SENT, &mut canon_buf),
+      Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(_)))
+    ));
+
+    // Exact capacity reporting on too-small buffer: 22-byte SOA into 0-byte slice reports 22.
+    let mut soa_msg = [0u8; 96];
+    let mut sb = MessageBuilder::<8>::try_new(&mut soa_msg, Header::query(2)).unwrap();
+    sb.push_record(
+      RecordSection::Answer,
+      "soa.example.",
+      ResourceType::Soa,
+      DnsClass::In,
+      60,
+      &RdataWrite::Soa(SoaWrite::new(
+        ".".into(),
+        ".".into(),
+        Serial::new(1),
+        2,
+        3,
+        4,
+        5,
+      )),
+    )
+    .unwrap();
+    let sn = sb.finish().unwrap();
+    let sview = MessageView::try_parse(&soa_msg[..sn]).unwrap();
+    let soa_rr = sview.answers().next().unwrap();
+    let mut empty = [0u8; 0];
+    assert_eq!(
+      soa_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut empty),
+      Err(CanonicalRdataError::BufferTooSmall(
+        BufferTooSmallDetail::new(22, 0)
+      ))
+    );
+    let mut exact = [0u8; 22];
+    assert_eq!(
+      soa_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut exact),
+      Ok(22)
+    );
   }
 }

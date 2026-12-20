@@ -305,6 +305,8 @@ pub enum EdnsErrorReason {
   InvalidPrefixLength,
   /// Client Subnet carries non-zero address bits beyond `SOURCE PREFIX-LENGTH` (RFC 7871 §6).
   NonZeroHostBits,
+  /// Extended DNS Error `EXTRA-TEXT` failed UTF-8 validation (RFC 8914 §2).
+  InvalidUtf8,
 }
 
 impl fmt::Display for EdnsErrorReason {
@@ -315,6 +317,7 @@ impl fmt::Display for EdnsErrorReason {
       Self::InvalidAddressFamily => f.write_str("invalid address family"),
       Self::InvalidPrefixLength => f.write_str("invalid prefix length"),
       Self::NonZeroHostBits => f.write_str("non-zero host bits beyond source prefix length"),
+      Self::InvalidUtf8 => f.write_str("invalid UTF-8 in EDNS option text"),
     }
   }
 }

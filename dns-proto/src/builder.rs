@@ -1094,6 +1094,11 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     if rtype == ResourceType::Opt {
       return Err(EncodeError::InvalidRdata(ResourceType::Opt));
     }
+    if let Some(expected) = rdata.expected_rtype()
+      && expected != rtype
+    {
+      return Err(EncodeError::InvalidRdata(rtype));
+    }
     self.write_name(name, true)?;
     self.write_rr_fixed_header(rtype, raw_rclass, ttl, 0)?;
     let rdlen_offset = self.cursor.saturating_sub(2);
