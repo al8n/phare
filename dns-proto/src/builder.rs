@@ -2,7 +2,7 @@
 //! [`WireName`], [`CompressionTable`], [`BuilderCheckpoint`], [`BuilderScope`]).
 
 use crate::{
-  class::DnsClass,
+  class::{DnsClass, MdnsClass},
   constants::{
     DEFAULT_COMPRESSION_TABLE, HEADER_SIZE, MAX_COMPRESSION_OFFSET, MAX_LABEL_BYTES, MAX_LABELS,
     MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_POINTER_HOPS,
@@ -1109,6 +1109,9 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     if let Some(expected) = rdata.expected_rtype()
       && expected != rtype
     {
+      return Err(EncodeError::InvalidRdata(rtype));
+    }
+    if rdata.requires_in_class() && MdnsClass::from_raw(raw_rclass).class() != DnsClass::In {
       return Err(EncodeError::InvalidRdata(rtype));
     }
     self.write_name(name, true)?;

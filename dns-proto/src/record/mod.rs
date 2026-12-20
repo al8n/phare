@@ -239,15 +239,28 @@ impl<'a> RecordRef<'a> {
     self.rdata_start as usize
   }
 
-  /// Parses and validates this record's `RDATA` according to [`Self::rtype`].
+  /// Returns `true` when the base 15-bit class (ignoring mDNS bit 15) is `IN`.
+  #[inline]
+  const fn is_in_class(&self) -> bool {
+    matches!(self.mdns_class().class(), DnsClass::In)
+  }
+
+  /// Parses and validates this record's `RDATA` according to [`Self::rtype`]
+  /// and [`Self::rclass`].
+  ///
+  /// Internet-only address records (`A`, `AAAA`) are parsed as typed views only
+  /// when the base class is `IN` (including mDNS bit-15 Cache-Flush `IN`);
+  /// other classes (such as Chaos `CH A`) are preserved transparently as
+  /// [`Rdata::Other`] per RFC 3597 §§2–3.
   pub fn rdata_view(&self) -> Result<Rdata<'a>, ParseError> {
     let start = usize::from(self.rdata_start);
     let len = usize::from(self.rdlength);
     let raw = self.rdata();
     let min_ptr = self.name.min_pointer_target();
+    let is_in = self.is_in_class();
     match self.rtype {
-      ResourceType::A => Ok(Rdata::A(A::try_parse(raw)?)),
-      ResourceType::Aaaa => Ok(Rdata::Aaaa(Aaaa::try_parse(raw)?)),
+      ResourceType::A if is_in => Ok(Rdata::A(A::try_parse(raw)?)),
+      ResourceType::Aaaa if is_in => Ok(Rdata::Aaaa(Aaaa::try_parse(raw)?)),
       ResourceType::Ns => Ok(Rdata::Ns(Ns::try_parse(self.message, start, len, min_ptr)?)),
       ResourceType::Cname => Ok(Rdata::Cname(Cname::try_parse(
         self.message,
@@ -349,6 +362,7 @@ impl<'a> RecordRef<'a> {
     sink: &mut S,
   ) -> Result<(), CanonicalRdataError> {
     let raw = self.rdata();
+    let is_in = self.is_in_class();
     match self.rtype {
       ResourceType::Txt => {
         let _ = Txt::try_parse(raw)?;
@@ -358,11 +372,11 @@ impl<'a> RecordRef<'a> {
           sink.write_slice(raw)
         }
       }
-      ResourceType::A => {
+      ResourceType::A if is_in => {
         let _ = A::try_parse(raw)?;
         sink.write_slice(raw)
       }
-      ResourceType::Aaaa => {
+      ResourceType::Aaaa if is_in => {
         let _ = Aaaa::try_parse(raw)?;
         sink.write_slice(raw)
       }
@@ -956,6 +970,13 @@ impl RdataWrite<'_> {
       Self::Nsec(_) => Some(ResourceType::Nsec),
       Self::Raw(_) => None,
     }
+  }
+
+  /// Returns `true` when this typed variant is defined only for the Internet
+  /// (`IN`) class (allowing mDNS bit-15 Cache-Flush on `IN`).
+  #[inline]
+  pub(crate) const fn requires_in_class(&self) -> bool {
+    matches!(self, Self::A(_) | Self::Aaaa(_))
   }
 }
 
@@ -1876,5 +1897,126 @@ mod tests {
         .unwrap();
       assert_eq!(v.as_slice(), &expected_rrsig);
     }
+  }
+
+  #[test]
+  fn address_records_are_class_aware_across_parse_canonical_and_encode() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(9)).unwrap();
+
+    // Typed A/AAAA under non-IN classes must be rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "x.example.",
+        ResourceType::A,
+        DnsClass::Ch,
+        60,
+        &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 1)),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::A))
+    );
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "x.example.",
+        ResourceType::Aaaa,
+        DnsClass::Ch,
+        60,
+        &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Aaaa))
+    );
+
+    // Raw CH A (`x.` + 16-bit Chaos address 0x1234) and raw CH AAAA are allowed.
+    let ch_a = b"\x01x\x00\x12\x34";
+    b.push_record(
+      RecordSection::Answer,
+      "x.example.",
+      ResourceType::A,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_a),
+    )
+    .unwrap();
+    let ch_aaaa = b"\xAA\xBB";
+    b.push_record(
+      RecordSection::Answer,
+      "x6.example.",
+      ResourceType::Aaaa,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_aaaa),
+    )
+    .unwrap();
+    // Ordinary IN A and mDNS cache-flush IN A/AAAA still work cleanly.
+    b.push_record(
+      RecordSection::Answer,
+      "v4.example.",
+      ResourceType::A,
+      DnsClass::In,
+      60,
+      &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 1)),
+    )
+    .unwrap();
+    b.push_record_raw(
+      RecordSection::Answer,
+      "mdns.local.",
+      ResourceType::A,
+      DnsClass::In.with_mdns_bit(true),
+      120,
+      &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 2)),
+    )
+    .unwrap();
+    b.push_record_raw(
+      RecordSection::Answer,
+      "mdns6.local.",
+      ResourceType::Aaaa,
+      DnsClass::In.with_mdns_bit(true),
+      120,
+      &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let rr_ch_a = ans.next().unwrap();
+    let rr_ch_aaaa = ans.next().unwrap();
+    let rr_in_a = ans.next().unwrap();
+    let rr_mdns_a = ans.next().unwrap();
+    let rr_mdns_aaaa = ans.next().unwrap();
+
+    assert!(matches!(
+      rr_ch_a.rdata_view().unwrap(),
+      Rdata::Other(raw) if raw == ch_a
+    ));
+    assert!(matches!(
+      rr_ch_aaaa.rdata_view().unwrap(),
+      Rdata::Other(raw) if raw == ch_aaaa
+    ));
+
+    let mut out = [0u8; 32];
+    let wn = rr_ch_a
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..wn], ch_a);
+    let wn6 = rr_ch_aaaa
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..wn6], ch_aaaa);
+
+    assert!(matches!(
+      rr_in_a.rdata_view().unwrap(),
+      Rdata::A(a) if a.addr() == Ipv4Addr::new(192, 0, 2, 1)
+    ));
+    assert!(matches!(
+      rr_mdns_a.rdata_view().unwrap(),
+      Rdata::A(a) if a.addr() == Ipv4Addr::new(192, 0, 2, 2)
+    ));
+    assert!(matches!(
+      rr_mdns_aaaa.rdata_view().unwrap(),
+      Rdata::Aaaa(a) if a.addr() == Ipv6Addr::LOCALHOST
+    ));
   }
 }
