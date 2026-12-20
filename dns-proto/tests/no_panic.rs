@@ -98,9 +98,10 @@ no_panic_shim! {
   fn shim_rcode_and_class(raw_class: u16, high_bit: bool, lo4: u8, hi8: u8) -> u16 {
     let rc = ResponseCode::from_parts(lo4, hi8);
     let mdns = MdnsClass::from_raw(raw_class);
+    let norm = MdnsClass::new(DnsClass::from_u16(raw_class), high_bit);
     let rebuilt = mdns.class().with_mdns_bit(high_bit ^ mdns.high_bit());
     let (cls, _) = DnsClass::split_mdns_bit(rebuilt);
-    cls.to_u16() ^ rc.to_u16()
+    cls.to_u16() ^ norm.to_raw() ^ rc.to_u16()
   }
 }
 
@@ -220,8 +221,8 @@ no_panic_shim! {
     b.set_compression_mode(mode);
     b.set_name_case(case);
     let _ = b.push_question(qname, ResourceType::Https, DnsClass::In);
-    let cp = b.checkpoint();
-    let _ = b.push_record_raw_bytes(
+    let mut cp = b.checkpoint();
+    let _ = cp.push_record_raw_bytes(
       RecordSection::Answer,
       &RawLabels::new([raw_label]),
       ResourceType::A,
@@ -229,15 +230,17 @@ no_panic_shim! {
       60,
       rdata,
     );
-    b.restore(cp);
-    let _ = b.push_record_raw_bytes(
-      RecordSection::Answer,
-      qname,
-      ResourceType::A,
-      DnsClass::In.to_u16(),
-      60,
-      rdata,
-    );
+    cp.rollback();
+    let _ = b.try_with_checkpoint(|tx| {
+      tx.push_record_raw_bytes(
+        RecordSection::Answer,
+        qname,
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        rdata,
+      )
+    });
     let _ = b.push_record_raw_bytes(
       RecordSection::Additional,
       "",

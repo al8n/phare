@@ -105,9 +105,13 @@ pub struct MdnsClass {
 
 impl MdnsClass {
   /// Constructs an [`MdnsClass`] from a base class and bit-15 flag.
+  ///
+  /// Any bit 15 already present on `class` is cleared and normalized to the
+  /// canonical 15-bit [`DnsClass`] so `MdnsClass::from_raw(m.to_raw()) == m`
+  /// holds for all inputs.
   #[inline]
   pub const fn new(class: DnsClass, high_bit: bool) -> Self {
-    Self { class, high_bit }
+    Self::from_raw(class.with_mdns_bit(high_bit))
   }
 
   /// Decodes a raw 16-bit wire class field by splitting bit 15.
@@ -166,6 +170,32 @@ mod tests {
     assert_eq!(DnsClass::In.with_mdns_bit(true), 0x8001);
     assert_eq!(DnsClass::In.with_mdns_bit(false), 0x0001);
     assert_eq!(DnsClass::split_mdns_bit(0x80FF), (DnsClass::Any, true));
+
+    // MdnsClass::new normalizes high-bit and raw-known DnsClass inputs so wire
+    // round trips preserve equality and hashing.
+    let norm_clear = MdnsClass::new(DnsClass::from_u16(0x8001), false);
+    assert_eq!(norm_clear.class(), DnsClass::In);
+    assert!(!norm_clear.high_bit());
+    assert_eq!(norm_clear.to_raw(), 0x0001);
+    assert_eq!(norm_clear, MdnsClass::from_raw(norm_clear.to_raw()));
+    assert_eq!(norm_clear, normal_in);
+
+    let norm_set = MdnsClass::new(DnsClass::from_u16(0x8001), true);
+    assert_eq!(norm_set.class(), DnsClass::In);
+    assert!(norm_set.high_bit());
+    assert_eq!(norm_set.to_raw(), 0x8001);
+    assert_eq!(norm_set, MdnsClass::from_raw(norm_set.to_raw()));
+    assert_eq!(norm_set, flush_in);
+
+    let norm_unknown = MdnsClass::new(DnsClass::from_u16(0x802A), false);
+    assert_eq!(norm_unknown.class(), DnsClass::Unknown(0x002A));
+    assert!(!norm_unknown.high_bit());
+    assert_eq!(norm_unknown, MdnsClass::from_raw(norm_unknown.to_raw()));
+
+    assert_eq!(
+      MdnsClass::new(DnsClass::Unknown(1), true),
+      MdnsClass::from_raw(0x8001)
+    );
 
     assert_eq!(
       Rendered::new(format_args!("{}", DnsClass::In)).as_str(),

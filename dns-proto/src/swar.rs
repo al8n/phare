@@ -82,6 +82,31 @@ pub(crate) fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
   true
 }
 
+/// Returns `true` when `actual` equals `expected` after folding ASCII
+/// uppercase letters (`0x41..=0x5A`) in `expected` to lowercase, 8 bytes at a
+/// time.
+#[inline]
+pub(crate) fn eq_ascii_lowercase(actual: &[u8], expected: &[u8]) -> bool {
+  if actual.len() != expected.len() {
+    return false;
+  }
+  let (a_chunks, a_tail) = actual.as_chunks::<8>();
+  let (e_chunks, e_tail) = expected.as_chunks::<8>();
+  for (ca, ce) in a_chunks.iter().zip(e_chunks.iter()) {
+    let wa = u64::from_ne_bytes(*ca);
+    let we = ascii_lower_word(u64::from_ne_bytes(*ce));
+    if wa != we {
+      return false;
+    }
+  }
+  for (&ba, &be) in a_tail.iter().zip(e_tail.iter()) {
+    if ba != be.to_ascii_lowercase() {
+      return false;
+    }
+  }
+  true
+}
+
 /// Mycroft's SWAR zero-byte predicate: sets bit 7 (`0x80`) in every lane whose
 /// value is `0x00`, and clears bit 7 in every non-zero lane.
 #[inline]
@@ -117,7 +142,8 @@ pub(crate) fn find_dot_or_backslash(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
   use super::{
-    ascii_lower_word, eq_ignore_ascii_case, find_dot_or_backslash, make_ascii_lowercase,
+    ascii_lower_word, eq_ascii_lowercase, eq_ignore_ascii_case, find_dot_or_backslash,
+    make_ascii_lowercase,
   };
 
   #[test]
@@ -171,6 +197,25 @@ mod tests {
     ));
     assert!(eq_ignore_ascii_case(b"", b""));
     assert!(!eq_ignore_ascii_case(b"abc", b"abcd"));
+
+    // Exact lowercase matching accepts already-lowercase actual bytes only.
+    assert!(eq_ascii_lowercase(
+      b"example-subdomain.123",
+      b"Example-SubDomain.123"
+    ));
+    assert!(!eq_ascii_lowercase(
+      b"Example-SubDomain.123",
+      b"Example-SubDomain.123"
+    ));
+    assert!(!eq_ascii_lowercase(
+      b"Example-SubDomain.123",
+      b"example-subdomain.123"
+    ));
+    assert!(!eq_ascii_lowercase(b"@@@@@@@@", b"````````"));
+    assert!(eq_ascii_lowercase(
+      &[0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, b'z'],
+      &[0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, b'Z']
+    ));
   }
 
   #[test]
