@@ -1012,16 +1012,39 @@ where
       write(data)
     }
     EdnsOption::Unknown(u) => {
-      let len = u16::try_from(u.data().len()).map_err(|_| {
+      let data = u.data();
+      let len = u16::try_from(data.len()).map_err(|_| {
         EncodeError::InvalidEdnsOption(EdnsOptionErrorDetail::new(
           code,
           EdnsErrorReason::InvalidLength,
         ))
       })?;
+      // If `Unknown` carries a recognized EDNS0 option code, enforce the same
+      // wire validation rules as the corresponding typed variant.
+      match EdnsOption::try_parse(code, data) {
+        Ok(EdnsOption::Ede(ede)) => {
+          if core::str::from_utf8(ede.extra_text_bytes()).is_err() {
+            return Err(EncodeError::InvalidEdnsOption(EdnsOptionErrorDetail::new(
+              code,
+              EdnsErrorReason::InvalidUtf8,
+            )));
+          }
+        }
+        Ok(_) => {}
+        Err(ParseError::MalformedEdnsOption(detail)) => {
+          return Err(EncodeError::InvalidEdnsOption(detail));
+        }
+        Err(_) => {
+          return Err(EncodeError::InvalidEdnsOption(EdnsOptionErrorDetail::new(
+            code,
+            EdnsErrorReason::InvalidLength,
+          )));
+        }
+      }
       let [c0, c1] = code.to_be_bytes();
       let [l0, l1] = len.to_be_bytes();
       write(&[c0, c1, l0, l1])?;
-      write(u.data())
+      write(data)
     }
     EdnsOption::Ecs(ecs) => {
       validate_ecs_fields(
@@ -1082,6 +1105,12 @@ where
       }
     }
     EdnsOption::Ede(ede) => {
+      if core::str::from_utf8(ede.extra_text_bytes()).is_err() {
+        return Err(EncodeError::InvalidEdnsOption(EdnsOptionErrorDetail::new(
+          code,
+          EdnsErrorReason::InvalidUtf8,
+        )));
+      }
       let total = 2usize
         .checked_add(ede.extra_text_bytes().len())
         .and_then(|n| u16::try_from(n).ok())
@@ -1237,5 +1266,88 @@ mod tests {
       KeepaliveTimeout::try_parse(&[0x01]),
       Err(ParseError::MalformedEdnsOption(_))
     ));
+  }
+
+  #[test]
+  fn encode_rejects_malformed_unknown_known_codes_and_invalid_ede_utf8() {
+    let mut noop = |_chunk: &[u8]| Ok::<(), EncodeError>(());
+
+    // Unknown carrying known option codes must pass the same wire validators.
+    assert!(matches!(
+      encode_edns_option(
+        &EdnsOption::Unknown(UnknownEdnsOption::new(EDNS_OPTION_COOKIE, &[])),
+        &mut noop
+      ),
+      Err(EncodeError::InvalidEdnsOption(d))
+        if d.code() == EDNS_OPTION_COOKIE && d.reason() == EdnsErrorReason::InvalidLength
+    ));
+    assert!(matches!(
+      encode_edns_option(
+        &EdnsOption::Unknown(UnknownEdnsOption::new(
+          EDNS_OPTION_ECS,
+          &[0x00, 0x01, 0x14, 0x00, 0xc0, 0x00, 0x0f]
+        )),
+        &mut noop
+      ),
+      Err(EncodeError::InvalidEdnsOption(d))
+        if d.code() == EDNS_OPTION_ECS && d.reason() == EdnsErrorReason::NonZeroHostBits
+    ));
+    assert!(matches!(
+      encode_edns_option(
+        &EdnsOption::Unknown(UnknownEdnsOption::new(EDNS_OPTION_KEEPALIVE, &[0x01])),
+        &mut noop
+      ),
+      Err(EncodeError::InvalidEdnsOption(d))
+        if d.code() == EDNS_OPTION_KEEPALIVE && d.reason() == EdnsErrorReason::InvalidLength
+    ));
+    assert!(matches!(
+      encode_edns_option(
+        &EdnsOption::Unknown(UnknownEdnsOption::new(EDNS_OPTION_EDE, &[0x00])),
+        &mut noop
+      ),
+      Err(EncodeError::InvalidEdnsOption(d))
+        if d.code() == EDNS_OPTION_EDE && d.reason() == EdnsErrorReason::InvalidLength
+    ));
+
+    // Typed EDE and Unknown(15) reject invalid UTF-8 while allowing embedded NUL.
+    assert!(matches!(
+      encode_edns_option(
+        &EdnsOption::Ede(ExtendedDnsError::new(EdeCode::Blocked, &[0xFF])),
+        &mut noop
+      ),
+      Err(EncodeError::InvalidEdnsOption(d))
+        if d.code() == EDNS_OPTION_EDE && d.reason() == EdnsErrorReason::InvalidUtf8
+    ));
+    assert!(matches!(
+      encode_edns_option(
+        &EdnsOption::Unknown(UnknownEdnsOption::new(
+          EDNS_OPTION_EDE,
+          &[0x00, 0x0F, 0xFF]
+        )),
+        &mut noop
+      ),
+      Err(EncodeError::InvalidEdnsOption(d))
+        if d.code() == EDNS_OPTION_EDE && d.reason() == EdnsErrorReason::InvalidUtf8
+    ));
+    assert!(
+      encode_edns_option(
+        &EdnsOption::Ede(ExtendedDnsError::new(EdeCode::Blocked, b"ok\0")),
+        &mut noop
+      )
+      .is_ok()
+    );
+    // Receive-side try_parse retains lossless access to raw non-UTF-8 bytes.
+    let raw_ede = ExtendedDnsError::try_parse(&[0x00, 0x0F, 0xFF]).unwrap();
+    assert_eq!(raw_ede.extra_text_bytes(), &[0xFF]);
+    assert!(raw_ede.extra_text().is_err());
+
+    // Genuinely unknown option codes remain lossless.
+    assert!(
+      encode_edns_option(
+        &EdnsOption::Unknown(UnknownEdnsOption::new(65001, &[0xFF, 0x00])),
+        &mut noop
+      )
+      .is_ok()
+    );
   }
 }

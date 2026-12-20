@@ -376,6 +376,7 @@ impl<'a> Svcb<'a> {
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
     let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(&[p0, p1]) = rdata.first_chunk::<2>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -387,7 +388,7 @@ impl<'a> Svcb<'a> {
     let priority = u16::from_be_bytes([p0, p1]);
 
     let name_start = rdata_start.saturating_add(2);
-    let (target, name_len) = NameRef::try_parse_uncompressed(message, name_start)?;
+    let (target, name_len) = NameRef::try_parse_uncompressed(rdata_prefix, name_start)?;
     let rem_after_prio = rdata_len.saturating_sub(2);
     if name_len > rem_after_prio {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -514,6 +515,12 @@ fn validate_svc_params_wire(raw: &[u8]) -> Result<(), ParseError> {
             return Err(ParseError::MalformedSvcParam(SvcParamErrorDetail::new(
               key,
               SvcParamErrorReason::MandatorySelf,
+            )));
+          }
+          if mk == SVC_PARAM_INVALID {
+            return Err(ParseError::MalformedSvcParam(SvcParamErrorDetail::new(
+              mk,
+              SvcParamErrorReason::ReservedKey,
             )));
           }
           if let Some(mp) = m_prev
@@ -777,6 +784,12 @@ pub(crate) fn encode_svcb_write<const COMP_N: usize>(
   // RFC 9460 §2.2: TargetName MUST NOT be compressed.
   builder.write_name(&svcb.target, false)?;
   if svcb.priority == 0 {
+    if let Some(first) = svcb.params.first() {
+      return Err(EncodeError::InvalidSvcParam(SvcParamErrorDetail::new(
+        first.key(),
+        SvcParamErrorReason::InvalidValue,
+      )));
+    }
     return Ok(());
   }
 
@@ -818,6 +831,12 @@ pub(crate) fn encode_svcb_write<const COMP_N: usize>(
               SvcParamErrorReason::MandatorySelf,
             )));
           }
+          if mk == SVC_PARAM_INVALID {
+            return Err(EncodeError::InvalidSvcParam(SvcParamErrorDetail::new(
+              mk,
+              SvcParamErrorReason::ReservedKey,
+            )));
+          }
           if let Some(prev_mk) = mp
             && mk <= prev_mk
           {
@@ -832,6 +851,12 @@ pub(crate) fn encode_svcb_write<const COMP_N: usize>(
       }
       SvcParamWrite::Alpn(_) => saw_alpn = true,
       SvcParamWrite::NoDefaultAlpn => saw_no_default_alpn = true,
+      SvcParamWrite::Unknown(_) if key <= SVC_PARAM_DOHPATH => {
+        return Err(EncodeError::InvalidSvcParam(SvcParamErrorDetail::new(
+          key,
+          SvcParamErrorReason::InvalidValue,
+        )));
+      }
       _ => {}
     }
     prev_key = Some(key);

@@ -134,6 +134,7 @@ impl<'a> Rrsig<'a> {
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
     let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(
       &[
@@ -162,7 +163,7 @@ impl<'a> Rrsig<'a> {
     };
 
     let name_start = rdata_start.saturating_add(18);
-    let (signer_name, name_len) = NameRef::try_parse_uncompressed(message, name_start)?;
+    let (signer_name, name_len) = NameRef::try_parse_uncompressed(rdata_prefix, name_start)?;
     let rem_after_hdr = rdata_len.saturating_sub(18);
     if name_len > rem_after_hdr {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -494,8 +495,9 @@ impl<'a> Nsec3<'a> {
     let Some((&[hash_algorithm, flags, i0, i1], rest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Nsec3));
     };
-    let (salt, rest) = parse_character_string(rest)?;
-    let (next_hashed_owner, bm_raw) = parse_character_string(rest)?;
+    let (salt, rest) = parse_character_string(rest, 4)?;
+    let hash_offset = 5usize.saturating_add(salt.len());
+    let (next_hashed_owner, bm_raw) = parse_character_string(rest, hash_offset)?;
     if next_hashed_owner.is_empty() {
       return Err(ParseError::MalformedRdata(ResourceType::Nsec3));
     }
@@ -660,7 +662,7 @@ impl<'a> Nsec3Param<'a> {
     let Some((&[hash_algorithm, flags, i0, i1], rest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Nsec3Param));
     };
-    let (salt, trailing) = parse_character_string(rest)?;
+    let (salt, trailing) = parse_character_string(rest, 4)?;
     if !trailing.is_empty() {
       return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
         rdata.len().saturating_sub(trailing.len()),
@@ -742,7 +744,8 @@ impl<'a> Tsig<'a> {
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
     let rdata_end = rdata_start.saturating_add(rdata_len);
-    let (algorithm_name, name_len) = NameRef::try_parse_uncompressed(message, rdata_start)?;
+    let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
+    let (algorithm_name, name_len) = NameRef::try_parse_uncompressed(rdata_prefix, rdata_start)?;
     if name_len > rdata_len {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         name_len,

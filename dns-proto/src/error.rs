@@ -305,6 +305,8 @@ pub enum EdnsErrorReason {
   InvalidPrefixLength,
   /// Client Subnet carries non-zero address bits beyond `SOURCE PREFIX-LENGTH` (RFC 7871 §6).
   NonZeroHostBits,
+  /// Extended DNS Error `EXTRA-TEXT` failed UTF-8 validation (RFC 8914 §2).
+  InvalidUtf8,
 }
 
 impl fmt::Display for EdnsErrorReason {
@@ -315,6 +317,7 @@ impl fmt::Display for EdnsErrorReason {
       Self::InvalidAddressFamily => f.write_str("invalid address family"),
       Self::InvalidPrefixLength => f.write_str("invalid prefix length"),
       Self::NonZeroHostBits => f.write_str("non-zero host bits beyond source prefix length"),
+      Self::InvalidUtf8 => f.write_str("invalid UTF-8 in EDNS option text"),
     }
   }
 }
@@ -448,6 +451,8 @@ pub enum CaaErrorReason {
   Truncated,
   /// Tag length was `0`.
   EmptyTag,
+  /// Tag length exceeded 255 octets.
+  TagTooLong,
   /// Tag contained a byte outside ASCII alphanumeric `a-zA-Z0-9`.
   InvalidTagByte,
 }
@@ -457,6 +462,7 @@ impl fmt::Display for CaaErrorReason {
     match self {
       Self::Truncated => f.write_str("truncated CAA RDATA"),
       Self::EmptyTag => f.write_str("empty CAA tag"),
+      Self::TagTooLong => f.write_str("CAA tag length exceeds 255 bytes"),
       Self::InvalidTagByte => f.write_str("non-alphanumeric ASCII byte in CAA tag"),
     }
   }
@@ -482,6 +488,8 @@ pub enum ParseError {
   PointerCycle(PointerCycleDetail),
   /// Compression pointer chain exceeded [`crate::MAX_POINTER_HOPS`] (`32`).
   PointerChainTooLong(u8),
+  /// Compression pointer targeted an offset inside the fixed 12-byte DNS header (`0..12`).
+  PointerIntoHeader(u16),
   /// Compression pointer appeared in a field where compression is forbidden.
   UnexpectedCompression(usize),
   /// Resource record `RDLENGTH` extended past the end of the message buffer.
@@ -534,6 +542,12 @@ impl fmt::Display for ParseError {
       ),
       Self::PointerChainTooLong(hops) => {
         write!(f, "compression pointer chain exceeded {hops} hops")
+      }
+      Self::PointerIntoHeader(target) => {
+        write!(
+          f,
+          "compression pointer targets fixed DNS header at offset {target}"
+        )
       }
       Self::UnexpectedCompression(at) => {
         write!(f, "disallowed compression pointer at offset {at}")
