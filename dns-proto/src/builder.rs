@@ -16,10 +16,7 @@ use crate::{
   rtype::{CompressionProfile, ResourceType},
   swar,
 };
-use core::{
-  fmt,
-  ops::{Deref, DerefMut},
-};
+use core::{fmt, ops::Deref};
 
 /// DNS message section eligible to receive resource records.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -175,8 +172,9 @@ impl<const N: usize> WireName for [&[u8]; N] {
   }
 }
 
-/// Wrapper allowing any cloneable iterator of raw label byte slices to be
-/// passed directly as a [`WireName`] without heap allocation.
+/// Wrapper allowing any copyable borrowed collection or slice reference
+/// (such as `&[Vec<u8>]`, `&Vec<Vec<u8>>`, or `[&[u8]; N]`) to be passed
+/// directly as a [`WireName`] without heap allocation or collection cloning.
 #[derive(Copy, Clone)]
 pub struct RawLabels<I> {
   labels: I,
@@ -189,7 +187,7 @@ impl<I> fmt::Debug for RawLabels<I> {
 }
 
 impl<I> RawLabels<I> {
-  /// Wraps an iterator of raw label byte slices as a [`WireName`].
+  /// Wraps a copyable label iterable as a [`WireName`].
   #[inline]
   pub const fn new(labels: I) -> Self {
     Self { labels }
@@ -198,7 +196,7 @@ impl<I> RawLabels<I> {
 
 impl<I> WireName for RawLabels<I>
 where
-  I: Clone + IntoIterator,
+  I: Copy + IntoIterator,
   I::Item: AsRef<[u8]>,
 {
   fn collect_labels<'b>(
@@ -210,7 +208,7 @@ where
     let mut nlabels = 0usize;
     let mut wire_octets = 1usize;
 
-    for item in self.labels.clone() {
+    for item in self.labels {
       let label = item.as_ref();
       if label.is_empty() {
         return Err(EncodeError::InvalidName(NameError::EmptyLabel));
@@ -435,21 +433,21 @@ struct BuilderSnapshot {
   cursor: usize,
   header: Header,
   section: Section,
+  name_case: NameCase,
+  compression_mode: CompressionMode,
   compression_used: usize,
   has_opt: bool,
 }
 
 /// Borrow-checked atomic rollback scope for a [`MessageBuilder`].
 ///
-/// Created by [`MessageBuilder::checkpoint`]. Dereferences to the underlying
-/// [`MessageBuilder`] so callers can append questions, records, or nested
-/// checkpoints normally. Call [`Self::commit`] to keep all writes performed
-/// inside the scope, or [`Self::rollback`] (or drop the checkpoint) to restore
-/// the builder atomically.
-///
-/// Because Rust's borrow checker ties this scope exclusively to the originating
-/// builder and enforces strict LIFO nesting, foreign and stale checkpoints are
-/// impossible at compile time with zero heap allocation and zero atomic state.
+/// Created by [`MessageBuilder::checkpoint`]. Implements read-only [`Deref`]
+/// to [`MessageBuilder`] and exposes forwarding write methods without handing
+/// out `&mut MessageBuilder`, preventing foreign-buffer swaps and stale
+/// restores at compile time with zero heap allocation and zero atomic state.
+/// Call [`Self::commit`] to keep writes performed inside the scope, or
+/// [`Self::rollback`] (or drop the guard) to restore cursor, header, section,
+/// encoding policies, compression entries, and `OPT` state atomically.
 ///
 /// [`fmt::Debug`] is redacted and never prints raw output buffer bytes.
 #[must_use = "dropping a BuilderCheckpoint without calling commit() rolls back all writes"]
@@ -464,6 +462,8 @@ impl<const COMP_N: usize> fmt::Debug for BuilderCheckpoint<'_, '_, COMP_N> {
     f.debug_struct("BuilderCheckpoint")
       .field("snapshot_cursor", &self.snapshot.cursor)
       .field("snapshot_section", &self.snapshot.section)
+      .field("snapshot_name_case", &self.snapshot.name_case)
+      .field("snapshot_compression_mode", &self.snapshot.compression_mode)
       .field("snapshot_compression_used", &self.snapshot.compression_used)
       .field("snapshot_has_opt", &self.snapshot.has_opt)
       .field("committed", &self.committed)
@@ -471,7 +471,82 @@ impl<const COMP_N: usize> fmt::Debug for BuilderCheckpoint<'_, '_, COMP_N> {
   }
 }
 
-impl<const COMP_N: usize> BuilderCheckpoint<'_, '_, COMP_N> {
+impl<'a, const COMP_N: usize> BuilderCheckpoint<'_, 'a, COMP_N> {
+  /// Mutable reference to the guarded builder's header (restored on rollback).
+  #[inline]
+  pub fn header_mut(&mut self) -> &mut Header {
+    self.builder.header_mut()
+  }
+
+  /// Sets the [`NameCase`] policy inside this scope (restored on rollback).
+  #[inline]
+  pub fn set_name_case(&mut self, case: NameCase) -> &mut Self {
+    self.builder.set_name_case(case);
+    self
+  }
+
+  /// Sets the [`CompressionMode`] policy inside this scope (restored on
+  /// rollback).
+  #[inline]
+  pub fn set_compression_mode(&mut self, mode: CompressionMode) -> &mut Self {
+    self.builder.set_compression_mode(mode);
+    self
+  }
+
+  /// Starts a nested borrow-checked rollback scope over the guarded builder.
+  #[inline]
+  pub fn checkpoint(&mut self) -> BuilderCheckpoint<'_, 'a, COMP_N> {
+    self.builder.checkpoint()
+  }
+
+  /// Runs `f` inside a nested atomic checkpoint scope, committing on `Ok` and
+  /// rolling back automatically on `Err`.
+  #[inline]
+  pub fn try_with_checkpoint<T, E, F>(&mut self, f: F) -> Result<T, E>
+  where
+    F: FnOnce(&mut BuilderCheckpoint<'_, 'a, COMP_N>) -> Result<T, E>,
+  {
+    self.builder.try_with_checkpoint(f)
+  }
+
+  /// Appends a Question entry with a standard [`DnsClass`].
+  #[inline]
+  pub fn push_question<N: WireName + ?Sized>(
+    &mut self,
+    name: &N,
+    qtype: ResourceType,
+    qclass: DnsClass,
+  ) -> Result<(), EncodeError> {
+    self.builder.push_question(name, qtype, qclass)
+  }
+
+  /// Appends a Question entry with a raw 16-bit `QCLASS`.
+  #[inline]
+  pub fn push_question_raw<N: WireName + ?Sized>(
+    &mut self,
+    name: &N,
+    qtype: ResourceType,
+    raw_qclass: u16,
+  ) -> Result<(), EncodeError> {
+    self.builder.push_question_raw(name, qtype, raw_qclass)
+  }
+
+  /// Appends a resource record whose `RDATA` is already encoded as raw octets.
+  #[inline]
+  pub fn push_record_raw_bytes<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    raw_rclass: u16,
+    ttl: u32,
+    rdata: &[u8],
+  ) -> Result<(), EncodeError> {
+    self
+      .builder
+      .push_record_raw_bytes(section, name, rtype, raw_rclass, ttl, rdata)
+  }
+
   /// Commits all writes performed inside this checkpoint scope.
   #[inline]
   pub fn commit(mut self) {
@@ -491,13 +566,6 @@ impl<'a, const COMP_N: usize> Deref for BuilderCheckpoint<'_, 'a, COMP_N> {
 
   #[inline]
   fn deref(&self) -> &Self::Target {
-    self.builder
-  }
-}
-
-impl<const COMP_N: usize> DerefMut for BuilderCheckpoint<'_, '_, COMP_N> {
-  #[inline]
-  fn deref_mut(&mut self) -> &mut Self::Target {
     self.builder
   }
 }
@@ -648,6 +716,8 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       cursor: self.cursor,
       header: self.header,
       section: self.section,
+      name_case: self.name_case,
+      compression_mode: self.compression_mode,
       compression_used: self.compression.used,
       has_opt: self.has_opt,
     }
@@ -658,6 +728,8 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     self.cursor = cp.cursor;
     self.header = cp.header;
     self.section = cp.section;
+    self.name_case = cp.name_case;
+    self.compression_mode = cp.compression_mode;
     self.compression.used = cp.compression_used;
     self.has_opt = cp.has_opt;
   }
@@ -666,8 +738,8 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   ///
   /// Call [`BuilderCheckpoint::commit`] to keep writes appended through the
   /// returned guard, or [`BuilderCheckpoint::rollback`] (or drop the guard) to
-  /// restore cursor, header counts, active section, compression entries, and
-  /// `OPT` state atomically.
+  /// restore cursor, header counts, active section, encoding policies,
+  /// compression entries, and `OPT` state atomically.
   #[inline]
   pub fn checkpoint(&mut self) -> BuilderCheckpoint<'_, 'a, COMP_N> {
     let snapshot = self.snapshot();
@@ -683,7 +755,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   #[inline]
   pub fn try_with_checkpoint<T, E, F>(&mut self, f: F) -> Result<T, E>
   where
-    F: FnOnce(&mut Self) -> Result<T, E>,
+    F: FnOnce(&mut BuilderCheckpoint<'_, 'a, COMP_N>) -> Result<T, E>,
   {
     let mut tx = self.checkpoint();
     let res = f(&mut tx);
@@ -1429,5 +1501,100 @@ mod tests {
     let n = b.finish().unwrap();
     let view = MessageView::try_parse(&out[..n]).unwrap();
     assert_eq!(view.answers().len(), 2);
+  }
+
+  #[test]
+  fn rollback_restores_policies_and_swapped_checkpoints_stay_paired() {
+    // Inner commit changing policies followed by outer Err rollback must restore
+    // Preserve case and Unicast compression mode.
+    let mut out = [0u8; 256];
+    let mut b = MessageBuilder::<16>::try_new(&mut out, Header::query(0x6666)).unwrap();
+    b.push_question("Example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    let err: Result<(), &str> = b.try_with_checkpoint(|outer| {
+      outer.try_with_checkpoint(|inner| -> Result<(), &str> {
+        inner.set_name_case(NameCase::Lowercase);
+        inner.set_compression_mode(CompressionMode::None);
+        inner
+          .push_question("TMP.Example.", ResourceType::A, DnsClass::In)
+          .unwrap();
+        Ok(())
+      })?;
+      Err("outer-abort")
+    });
+    assert_eq!(err, Err("outer-abort"));
+
+    let before_second = b.len();
+    b.push_question("AbC.Example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    // Compressed `AbC.<ptr(12)>`: 1 + 3 + 2 + 4 = 10 bytes (uncompressed would be 17).
+    assert_eq!(b.len(), before_second + 10);
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    let mut qs = view.questions();
+    let _ = qs.next().unwrap();
+    let q2 = qs.next().unwrap();
+    let mut pres = Rendered::empty();
+    q2.qname().write_presentation(&mut pres).unwrap();
+    assert_eq!(pres.as_str(), "AbC.Example.");
+
+    // Swapping two freestanding BuilderCheckpoints keeps each builder paired
+    // with its own snapshot.
+    let mut buf1 = [0x40u8; 64];
+    let mut buf2 = [0x40u8; 64];
+    let mut b1 = MessageBuilder::<8>::try_new(&mut buf1, Header::query(1)).unwrap();
+    let mut b2 = MessageBuilder::<8>::try_new(&mut buf2, Header::query(2)).unwrap();
+    b1.push_question("first.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    let b1_base = b1.len();
+    let b2_base = b2.len();
+    {
+      let mut tx1 = b1.checkpoint();
+      let mut tx2 = b2.checkpoint();
+      tx1
+        .push_question("extra1.example.", ResourceType::A, DnsClass::In)
+        .unwrap();
+      tx2
+        .push_question("extra2.example.", ResourceType::A, DnsClass::In)
+        .unwrap();
+      core::mem::swap(&mut tx1, &mut tx2);
+      // Drop both without commit: each builder restores its own pre-checkpoint state.
+    }
+    assert_eq!(b1.len(), b1_base);
+    assert_eq!(b1.header().question_count(), 1);
+    assert_eq!(b2.len(), b2_base);
+    assert_eq!(b2.header().question_count(), 0);
+    let n1 = b1.finish().unwrap();
+    let n2 = b2.finish().unwrap();
+    assert_eq!(
+      MessageView::try_parse(&buf1[..n1])
+        .unwrap()
+        .questions()
+        .len(),
+      1
+    );
+    assert_eq!(
+      MessageView::try_parse(&buf2[..n2])
+        .unwrap()
+        .questions()
+        .len(),
+      0
+    );
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  #[test]
+  fn raw_labels_borrows_vec_of_vecs_without_cloning() {
+    let labels = std::vec![b"svc".to_vec(), b"example".to_vec()];
+    let mut out = [0u8; 64];
+    let mut b = MessageBuilder::<8>::try_new(&mut out, Header::query(0x7777)).unwrap();
+    b.push_question(&RawLabels::new(&labels), ResourceType::Ptr, DnsClass::In)
+      .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    let q = view.questions().next().unwrap();
+    let mut pres = Rendered::empty();
+    q.qname().write_presentation(&mut pres).unwrap();
+    assert_eq!(pres.as_str(), "svc.example.");
   }
 }
