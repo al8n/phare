@@ -2,17 +2,19 @@
 //! [`WireName`], [`CompressionTable`], [`BuilderCheckpoint`], [`BuilderScope`]).
 
 use crate::{
-  class::DnsClass,
+  class::{DnsClass, MdnsClass},
   constants::{
     DEFAULT_COMPRESSION_TABLE, HEADER_SIZE, MAX_COMPRESSION_OFFSET, MAX_LABEL_BYTES, MAX_LABELS,
     MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_POINTER_HOPS,
   },
+  edns::{OptWrite, encode_edns_option},
   error::{
     BufferTooSmallDetail, EncodeError, LabelTooLongDetail, NameError, NameTooLongDetail, Section,
     SectionOrderDetail,
   },
   header::Header,
   name::{NameCase, NameRef, collect_presentation_labels},
+  record::{RdataWrite, encode_rdata_write},
   rtype::{CompressionProfile, ResourceType},
   swar,
 };
@@ -291,10 +293,21 @@ cfg_heap! {
 ///    preventing both hash-collision corruption and silent case changes.
 /// 3. Candidate verification reserves one hop against [`MAX_POINTER_HOPS`] so
 ///    the newly emitted pointer never exceeds the decoder's hop ceiling.
-#[derive(Debug, Copy, Clone)]
+///
+/// [`fmt::Debug`] is bounded and redacted, printing only `used` and `capacity`.
+#[derive(Copy, Clone)]
 pub struct CompressionTable<const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
   entries: [(u64, u16); COMP_N],
   used: usize,
+}
+
+impl<const COMP_N: usize> fmt::Debug for CompressionTable<COMP_N> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("CompressionTable")
+      .field("used", &self.used)
+      .field("capacity", &COMP_N)
+      .finish()
+  }
 }
 
 impl<const COMP_N: usize> CompressionTable<COMP_N> {
@@ -414,7 +427,8 @@ fn wire_matches_suffix_for_case(
   suffix: &[&[u8]],
   case: NameCase,
 ) -> bool {
-  let Ok((nr, _)) = NameRef::try_parse(written, offset) else {
+  #[allow(clippy::cast_possible_truncation)]
+  let Ok((nr, _)) = NameRef::try_parse_with_min_target(written, offset, HEADER_SIZE as u16) else {
     return false;
   };
   let mut wire_labels = nr.labels_with_max_hops(MAX_POINTER_HOPS.saturating_sub(1));
@@ -540,6 +554,44 @@ impl<'a, const COMP_N: usize> BuilderCheckpoint<'_, 'a, COMP_N> {
     raw_qclass: u16,
   ) -> Result<(), EncodeError> {
     self.builder.push_question_raw(name, qtype, raw_qclass)
+  }
+
+  /// Appends a typed resource record with a standard [`DnsClass`].
+  #[inline]
+  pub fn push_record<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    rclass: DnsClass,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    self
+      .builder
+      .push_record(section, name, rtype, rclass, ttl, rdata)
+  }
+
+  /// Appends a typed resource record with a raw 16-bit `CLASS`.
+  #[inline]
+  pub fn push_record_raw<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    raw_rclass: u16,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    self
+      .builder
+      .push_record_raw(section, name, rtype, raw_rclass, ttl, rdata)
+  }
+
+  /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section.
+  #[inline]
+  pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
+    self.builder.push_opt_additional(opt)
   }
 
   /// Appends a resource record whose `RDATA` is already encoded as raw octets.
@@ -674,6 +726,44 @@ impl<'a, const COMP_N: usize> BuilderScope<'_, 'a, COMP_N> {
     self.builder.push_question_raw(name, qtype, raw_qclass)
   }
 
+  /// Appends a typed resource record with a standard [`DnsClass`].
+  #[inline]
+  pub fn push_record<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    rclass: DnsClass,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    self
+      .builder
+      .push_record(section, name, rtype, rclass, ttl, rdata)
+  }
+
+  /// Appends a typed resource record with a raw 16-bit `CLASS`.
+  #[inline]
+  pub fn push_record_raw<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    raw_rclass: u16,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    self
+      .builder
+      .push_record_raw(section, name, rtype, raw_rclass, ttl, rdata)
+  }
+
+  /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section.
+  #[inline]
+  pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
+    self.builder.push_opt_additional(opt)
+  }
+
   /// Appends a resource record whose `RDATA` is already encoded as raw octets.
   #[inline]
   pub fn push_record_raw_bytes<N: WireName + ?Sized>(
@@ -794,6 +884,18 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   pub const fn with_compression_mode(mut self, mode: CompressionMode) -> Self {
     self.compression_mode = mode;
     self
+  }
+
+  /// Active [`NameCase`] policy.
+  #[inline]
+  pub const fn name_case(&self) -> NameCase {
+    self.name_case
+  }
+
+  /// Active [`CompressionMode`] policy.
+  #[inline]
+  pub const fn compression_mode(&self) -> CompressionMode {
+    self.compression_mode
   }
 
   /// Sets the [`CompressionMode`] policy in place.
@@ -951,6 +1053,131 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     let [c0, c1] = raw_qclass.to_be_bytes();
     self.write_slice(&[t0, t1, c0, c1])?;
     self.increment_section_count(Section::Question)?;
+    Ok(())
+  }
+
+  /// Appends a typed resource record with a standard [`DnsClass`].
+  ///
+  /// Enforces DNS section order, embedded RDATA compression rules per active
+  /// [`CompressionMode`], `u16` `RDLENGTH` bounds, and atomic rollback on error.
+  pub fn push_record<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    rclass: DnsClass,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    self.push_record_raw(section, name, rtype, rclass.to_u16(), ttl, rdata)
+  }
+
+  /// Appends a typed resource record with a raw 16-bit `CLASS` (for example,
+  /// setting the mDNS bit-15 `Cache-Flush` flag via [`DnsClass::with_mdns_bit`]).
+  pub fn push_record_raw<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    raw_rclass: u16,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    let cp = self.snapshot();
+    let res = self.push_record_inner(section, name, rtype, raw_rclass, ttl, rdata);
+    if res.is_err() {
+      self.restore_snapshot(cp);
+    }
+    res
+  }
+
+  fn push_record_inner<N: WireName + ?Sized>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    rtype: ResourceType,
+    raw_rclass: u16,
+    ttl: u32,
+    rdata: &RdataWrite<'_>,
+  ) -> Result<(), EncodeError> {
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let target_section = section.as_section();
+    self.advance_section(target_section)?;
+    if rtype == ResourceType::Opt {
+      return Err(EncodeError::InvalidRdata(ResourceType::Opt));
+    }
+    if let Some(expected) = rdata.expected_rtype()
+      && expected != rtype
+    {
+      return Err(EncodeError::InvalidRdata(rtype));
+    }
+    if rdata.requires_in_class() && MdnsClass::from_raw(raw_rclass).class() != DnsClass::In {
+      return Err(EncodeError::InvalidRdata(rtype));
+    }
+    self.write_name(name, true)?;
+    self.write_rr_fixed_header(rtype, raw_rclass, ttl, 0)?;
+    let rdlen_offset = self.cursor.saturating_sub(2);
+    let rdata_start = self.cursor;
+    encode_rdata_write(self, rtype, rdata)?;
+    let rdata_len = self.cursor.saturating_sub(rdata_start);
+    let Ok(rdlen) = u16::try_from(rdata_len) else {
+      return Err(EncodeError::RdataTooLong(rdata_len));
+    };
+    self.patch_u16(rdlen_offset, rdlen)?;
+    self.increment_section_count(target_section)?;
+    Ok(())
+  }
+
+  /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section
+  /// (RFC 6891 §6.1.1), enforcing root owner name (`0x00`), `OPT` type (`41`),
+  /// single-`OPT` uniqueness, option validation, and atomic rollback on error.
+  pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
+    let cp = self.snapshot();
+    let res = self.push_opt_additional_inner(opt);
+    if res.is_err() {
+      self.restore_snapshot(cp);
+    }
+    res
+  }
+
+  fn push_opt_additional_inner(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
+    self.advance_section(Section::Additional)?;
+    if self.has_opt {
+      return Err(EncodeError::DuplicateOpt);
+    }
+    self.has_opt = true;
+    self.write_u8(0)?;
+    self.write_rr_fixed_header(ResourceType::Opt, opt.udp_payload_size(), opt.raw_ttl(), 0)?;
+    let rdlen_offset = self.cursor.saturating_sub(2);
+    let rdata_start = self.cursor;
+    for option in opt.options() {
+      encode_edns_option(option, |chunk| self.write_slice(chunk))?;
+    }
+    let rdata_len = self.cursor.saturating_sub(rdata_start);
+    let Ok(rdlen) = u16::try_from(rdata_len) else {
+      return Err(EncodeError::RdataTooLong(rdata_len));
+    };
+    self.patch_u16(rdlen_offset, rdlen)?;
+    self.increment_section_count(Section::Additional)?;
+    Ok(())
+  }
+
+  /// Overwrites a previously reserved 2-byte big-endian field at `offset`.
+  #[inline]
+  fn patch_u16(&mut self, offset: usize, value: u16) -> Result<(), EncodeError> {
+    let Some(end) = offset.checked_add(2) else {
+      return Err(EncodeError::MessageTooLarge(usize::MAX));
+    };
+    let Some(dst) = self.out.get_mut(offset..end) else {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        end,
+        self.out.len(),
+      )));
+    };
+    let bytes = value.to_be_bytes();
+    if dst.len() == bytes.len() {
+      dst.copy_from_slice(&bytes);
+    }
     Ok(())
   }
 
@@ -1260,22 +1487,18 @@ mod tests {
 
   #[test]
   fn builder_reproduces_vector_m1_byte_for_byte() {
+    use crate::{DnsCookie, EdnsOptionWrite, OptWrite};
+
     let mut out = [0u8; 64];
     let mut b = MessageBuilder::<32>::try_new(&mut out, Header::query(0x1234)).unwrap();
     b.push_question("Example.COM.", ResourceType::Https, DnsClass::In)
       .unwrap();
-    let opt_rdata = [
-      0x00, 0x0a, 0x00, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    ];
-    b.push_record_raw_bytes(
-      RecordSection::Additional,
-      "",
-      ResourceType::Opt,
-      1232,
-      0x0000_8000,
-      &opt_rdata,
-    )
-    .unwrap();
+    let cookie = DnsCookie::new([1, 2, 3, 4, 5, 6, 7, 8], None).unwrap();
+    let opts = [EdnsOptionWrite::Cookie(cookie)];
+    let opt = OptWrite::new(1232).with_dnssec_ok(true).with_options(&opts);
+    b.push_opt_additional(&opt).unwrap();
+    // Second OPT must be rejected cleanly with DuplicateOpt.
+    assert_eq!(b.push_opt_additional(&opt), Err(EncodeError::DuplicateOpt));
     let n = b.finish().unwrap();
     assert_eq!(&out[..n], &V_M1);
   }

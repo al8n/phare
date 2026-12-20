@@ -19,11 +19,18 @@ macro_rules! no_panic_shim {
   };
 }
 
-use core::{fmt, hint::black_box};
+use core::{
+  fmt,
+  hint::black_box,
+  net::{Ipv4Addr, Ipv6Addr},
+};
 use dns_proto::{
-  __no_panic_internals as internal, CompressionMode, CompressionProfile, DnsClass, Flags,
-  FrameStatus, Header, MdnsClass, MessageBuilder, MessageView, NameCase, NameRef, Opcode,
-  RawLabels, RdataCompression, RecordSection, ResourceType, ResponseCode, TcpFrame,
+  __no_panic_internals as internal, CanonicalRdataForm, ClientSubnet, CompressionMode,
+  CompressionProfile, DnsClass, DnsCookie, ECS_FAMILY_IPV4, EdeCode, EdnsOption, EdnsOptionWrite,
+  ExtendedDnsError, Flags, FrameStatus, Header, HinfoWrite, KeepaliveTimeout, MdnsClass,
+  MessageBuilder, MessageView, MxWrite, NameCase, NameRef, NsecWrite, Opcode, OptWrite, RawLabels,
+  Rdata, RdataCompression, RdataWrite, RecordSection, ResourceType, ResponseCode, Serial, SoaWrite,
+  SrvWrite, TcpFrame, TxtWrite, TypeBitmap,
 };
 
 struct FixedFmt<'a> {
@@ -246,6 +253,193 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over EDNS0 `OptRef`, `EdnsOptions`, `extended_rcode`, and `push_opt_additional`.
+  fn shim_edns_parse_and_encode(
+    input: &[u8],
+    out: &mut [u8],
+    cookie_client: [u8; 8],
+    ecs_prefix: &[u8],
+    ede_text: &[u8],
+  ) -> usize {
+    let mut acc = 0usize;
+    if let Ok(view) = MessageView::try_parse(input) {
+      acc = acc.wrapping_add(usize::from(view.extended_rcode().map_or(0, ResponseCode::to_u16)));
+      if let Ok(Some(opt)) = view.edns() {
+        acc = acc.wrapping_add(usize::from(opt.udp_payload_size()));
+        for item in opt.options() {
+          match item {
+            Ok(EdnsOption::Ecs(ecs)) => {
+              acc = acc
+                .wrapping_add(usize::from(ecs.as_ipv4().is_some()))
+                .wrapping_add(usize::from(ecs.as_ipv6().is_some()));
+            }
+            Ok(EdnsOption::Cookie(c)) => {
+              acc = acc.wrapping_add(usize::from(c.client()[0]));
+            }
+            Ok(EdnsOption::Ede(e)) => {
+              acc = acc.wrapping_add(e.extra_text().map_or(0, str::len));
+            }
+            Ok(other) => {
+              acc = acc.wrapping_add(usize::from(other.code()));
+            }
+            Err(_) => {
+              acc = acc.wrapping_add(1);
+            }
+          }
+        }
+      }
+    }
+    if let Ok(mut b) = MessageBuilder::<8>::try_new(out, Header::query(0x4242)) {
+      let mut options = [
+        EdnsOptionWrite::Keepalive(KeepaliveTimeout::new(Some(300))),
+        EdnsOptionWrite::Ede(ExtendedDnsError::new(EdeCode::Blocked, ede_text)),
+        EdnsOptionWrite::Padding(&[0, 0, 0, 0]),
+      ];
+      if let Ok(cookie) = DnsCookie::new(cookie_client, None) {
+        options[2] = EdnsOptionWrite::Cookie(cookie);
+      }
+      if let Ok(ecs) = ClientSubnet::new(ECS_FAMILY_IPV4, 24, 0, ecs_prefix) {
+        options[0] = EdnsOptionWrite::Ecs(ecs);
+      }
+      let opt = OptWrite::new(1232).with_dnssec_ok(true).with_options(&options);
+      let _ = b.push_opt_additional(&opt);
+      acc = acc.wrapping_add(b.finish().unwrap_or(0));
+    }
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over typed core RDATA parsing/encoding, multi-window `TypeBitmap`, and `Serial`.
+  fn shim_core_rdata_parse_and_encode(
+    input: &[u8],
+    bitmap_raw: &[u8],
+    out: &mut [u8],
+    types: &[ResourceType],
+    txt_seg: &[u8],
+    serial_a: u32,
+    serial_b: u32,
+  ) -> usize {
+    let mut acc = usize::from(Serial::new(serial_a).serial_lt(Serial::new(serial_b)));
+    if let Ok(bm) = TypeBitmap::try_parse(bitmap_raw) {
+      acc = acc.wrapping_add(usize::from(bm.contains(ResourceType::Https)));
+      for rt in bm.types() {
+        acc = acc.wrapping_add(usize::from(rt.to_u16()));
+      }
+    }
+    if let Ok(view) = MessageView::try_parse(input) {
+      for rr in view.answers().chain(view.authority()).chain(view.additional()) {
+        match rr.rdata_view() {
+          Ok(Rdata::A(a)) => acc = acc.wrapping_add(usize::from(a.addr().octets()[0])),
+          Ok(Rdata::Aaaa(a)) => acc = acc.wrapping_add(usize::from(a.addr().octets()[0])),
+          Ok(Rdata::Soa(s)) => acc = acc.wrapping_add(s.serial().to_u32() as usize),
+          Ok(Rdata::Txt(t)) => {
+            for seg in t.segments() {
+              acc = acc.wrapping_add(seg.len());
+            }
+          }
+          Ok(Rdata::Nsec(n)) => {
+            acc = acc.wrapping_add(usize::from(n.type_bitmap().contains(ResourceType::A)));
+          }
+          Ok(_) => acc = acc.wrapping_add(1),
+          Err(_) => {}
+        }
+      }
+    }
+    if let Ok(mut b) = MessageBuilder::<16>::try_new(out, Header::query(0x5555)) {
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::A,
+        DnsClass::In,
+        60,
+        &RdataWrite::A(Ipv4Addr::LOCALHOST),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Aaaa,
+        DnsClass::In,
+        60,
+        &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Soa,
+        DnsClass::In,
+        60,
+        &RdataWrite::Soa(SoaWrite::new(
+          "ns.example.".into(),
+          "host.example.".into(),
+          Serial::new(serial_a),
+          3600,
+          900,
+          604_800,
+          300,
+        )),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Mx,
+        DnsClass::In,
+        60,
+        &RdataWrite::Mx(MxWrite::new(10, "mail.example.".into())),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Srv,
+        DnsClass::In,
+        60,
+        &RdataWrite::Srv(SrvWrite::new(1, 2, 443, "a.example.".into())),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Hinfo,
+        DnsClass::In,
+        60,
+        &RdataWrite::Hinfo(HinfoWrite::new(txt_seg, txt_seg)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Txt,
+        DnsClass::In,
+        60,
+        &RdataWrite::Txt(TxtWrite::new(&[txt_seg]).with_normalise_empty(true)),
+      );
+      let _ = b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::Nsec,
+        DnsClass::In,
+        60,
+        &RdataWrite::Nsec(NsecWrite::new("b.example.".into(), types)),
+      );
+      acc = acc.wrapping_add(b.finish().unwrap_or(0));
+    }
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `RecordRef::write_canonical_rdata_into` across all four forms.
+  fn shim_canonical_rdata(input: &[u8], out: &mut [u8], form: CanonicalRdataForm) -> usize {
+    let Ok(view) = MessageView::try_parse(input) else {
+      return 0;
+    };
+    let mut acc = 0usize;
+    for rr in view.answers().chain(view.authority()).chain(view.additional()) {
+      acc = acc.wrapping_add(rr.write_canonical_rdata_into(form, out).unwrap_or(0));
+    }
+    acc
+  }
+}
+
 #[test]
 fn wire_primitives_names_messages_and_builder_are_panic_free() {
   let wire = Header::query(0x1234).with_question_count(1).to_bytes();
@@ -331,6 +525,52 @@ fn wire_primitives_names_messages_and_builder_are_panic_free() {
   assert!(built_len > 12);
   assert!(shim_message_view_parse(black_box(&out[..built_len])) > 0);
   assert_eq!(shim_message_view_parse(black_box(&out[..4])), 0);
+
+  let mut edns_out = [0u8; 256];
+  assert!(
+    shim_edns_parse_and_encode(
+      black_box(&out[..built_len]),
+      black_box(edns_out.as_mut_slice()),
+      black_box([1, 2, 3, 4, 5, 6, 7, 8]),
+      black_box(&[192, 0, 2]),
+      black_box(b"Blocked"),
+    ) > 0
+  );
+
+  let mut core_out = [0u8; 512];
+  let bm_wire = [0x00u8, 0x06, 0x40, 0x01, 0x00, 0x00, 0x00, 0x03];
+  let nsec_types = [
+    ResourceType::A,
+    ResourceType::Aaaa,
+    ResourceType::Unknown(1234),
+  ];
+  assert!(
+    shim_core_rdata_parse_and_encode(
+      black_box(&out[..built_len]),
+      black_box(bm_wire.as_slice()),
+      black_box(core_out.as_mut_slice()),
+      black_box(nsec_types.as_slice()),
+      black_box(b"k=v"),
+      black_box(10),
+      black_box(20),
+    ) > 0
+  );
+
+  let mut canon_out = [0u8; 256];
+  for form in [
+    CanonicalRdataForm::UNICAST_CANONICAL,
+    CanonicalRdataForm::MDNS_AS_SENT,
+    CanonicalRdataForm::MDNS_PRESERVING_CASE,
+    CanonicalRdataForm::MDNS_FOLDED,
+  ] {
+    assert!(
+      shim_canonical_rdata(
+        black_box(core_out.as_slice()),
+        black_box(canon_out.as_mut_slice()),
+        black_box(form),
+      ) > 0
+    );
+  }
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

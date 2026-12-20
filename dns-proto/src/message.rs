@@ -3,9 +3,11 @@
 
 use crate::{
   constants::{HEADER_SIZE, MAX_MESSAGE_BYTES},
+  edns::OptRef,
   error::{ParseError, Section},
   header::Header,
   question::QuestionRef,
+  rcode::ResponseCode,
   record::RecordRef,
   rtype::ResourceType,
 };
@@ -72,7 +74,7 @@ impl<'a> MessageView<'a> {
     let mut cursor = HEADER_SIZE;
 
     for _ in 0..header.question_count() {
-      let (_, consumed) = QuestionRef::try_parse(buf, cursor)?;
+      let (_, consumed) = QuestionRef::try_parse_in_message(buf, cursor)?;
       cursor = cursor.saturating_add(consumed);
     }
     let answers_start = cursor;
@@ -80,7 +82,7 @@ impl<'a> MessageView<'a> {
     let mut opt = OptLocation::None;
 
     for _ in 0..header.answer_count() {
-      let (rr, consumed) = RecordRef::try_parse(buf, cursor)?;
+      let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt && opt == OptLocation::None {
         opt = OptLocation::WrongSection(Section::Answer);
       }
@@ -89,7 +91,7 @@ impl<'a> MessageView<'a> {
     let authority_start = cursor;
 
     for _ in 0..header.authority_count() {
-      let (rr, consumed) = RecordRef::try_parse(buf, cursor)?;
+      let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt && opt == OptLocation::None {
         opt = OptLocation::WrongSection(Section::Authority);
       }
@@ -99,7 +101,7 @@ impl<'a> MessageView<'a> {
 
     for _ in 0..header.additional_count() {
       let rr_start = cursor;
-      let (rr, consumed) = RecordRef::try_parse(buf, cursor)?;
+      let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt {
         opt = match opt {
           OptLocation::None => OptLocation::At(rr_start),
@@ -194,13 +196,38 @@ impl<'a> MessageView<'a> {
       OptLocation::Duplicate => Err(ParseError::DuplicateOpt),
       OptLocation::WrongSection(sec) => Err(ParseError::OptInWrongSection(sec)),
       OptLocation::At(offset) => {
-        let (rr, _) = RecordRef::try_parse(self.message, offset)?;
+        let (rr, _) = RecordRef::try_parse_in_message(self.message, offset)?;
         if !rr.name().is_root() {
           return Err(ParseError::OptNonRootName);
         }
         Ok(Some(rr))
       }
     }
+  }
+
+  /// Returns the parsed EDNS0 [`OptRef`] from the Additional section in O(1),
+  /// enforcing RFC 6891 §6.1.1 and §6.1.2 placement rules.
+  #[inline]
+  pub fn edns(&self) -> Result<Option<OptRef<'a>>, ParseError> {
+    let Some(rr) = self.opt_record()? else {
+      return Ok(None);
+    };
+    Ok(Some(OptRef::from_validated_record(
+      rr.raw_rclass(),
+      rr.ttl(),
+      rr.rdata(),
+    )))
+  }
+
+  /// Combines the 4-bit header `RCODE` with the upper 8 bits from the EDNS0
+  /// `OPT` pseudo-RR (if present) into the full 12-bit [`ResponseCode`].
+  pub fn extended_rcode(&self) -> Result<ResponseCode, ParseError> {
+    let low4 = self.header.flags().response_code().header_low4();
+    let upper8 = match self.edns()? {
+      Some(opt) => opt.extended_rcode_upper(),
+      None => 0,
+    };
+    Ok(ResponseCode::from_parts(low4, upper8))
   }
 }
 
@@ -228,7 +255,7 @@ impl<'a> Iterator for Questions<'a> {
     if self.remaining == 0 {
       return None;
     }
-    let Ok((q, consumed)) = QuestionRef::try_parse(self.message, self.cursor) else {
+    let Ok((q, consumed)) = QuestionRef::try_parse_in_message(self.message, self.cursor) else {
       self.remaining = 0;
       return None;
     };
@@ -278,7 +305,7 @@ impl<'a> Iterator for Records<'a> {
     if self.remaining == 0 {
       return None;
     }
-    let Ok((rr, consumed)) = RecordRef::try_parse(self.message, self.cursor) else {
+    let Ok((rr, consumed)) = RecordRef::try_parse_in_message(self.message, self.cursor) else {
       self.remaining = 0;
       return None;
     };
@@ -352,12 +379,17 @@ mod tests {
     q.qname().write_presentation(&mut pres).unwrap();
     assert_eq!(pres.as_str(), "Example.COM.");
 
-    let opt = view.opt_record().unwrap().unwrap();
-    assert!(opt.name().is_root());
-    assert_eq!(opt.rtype(), ResourceType::Opt);
-    assert_eq!(opt.raw_rclass(), 1232);
-    assert_eq!(opt.ttl(), 0x0000_8000);
-    assert_eq!(opt.rdata().len(), 12);
+    let opt = view.edns().unwrap().unwrap();
+    assert_eq!(opt.udp_payload_size(), 1232);
+    assert!(opt.dnssec_ok());
+    assert_eq!(view.extended_rcode(), Ok(crate::ResponseCode::NoError));
+    let mut opts = opt.options();
+    assert!(matches!(
+      opts.next(),
+      Some(Ok(crate::EdnsOption::Cookie(c)))
+        if c.client() == [1, 2, 3, 4, 5, 6, 7, 8] && c.server().is_none()
+    ));
+    assert!(opts.next().is_none());
 
     debug_probe::assert_withholds_all(&view, &V_M1, &["Example", "COM"]);
     debug_probe::assert_withholds_all(&view.questions(), &V_M1, &["Example", "COM"]);
