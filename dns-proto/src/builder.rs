@@ -5,7 +5,7 @@ use crate::{
   class::DnsClass,
   constants::{
     DEFAULT_COMPRESSION_TABLE, HEADER_SIZE, MAX_COMPRESSION_OFFSET, MAX_LABEL_BYTES, MAX_LABELS,
-    MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
+    MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_POINTER_HOPS,
   },
   error::{
     BufferTooSmallDetail, EncodeError, LabelTooLongDetail, NameError, NameTooLongDetail, Section,
@@ -16,7 +16,10 @@ use crate::{
   rtype::{CompressionProfile, ResourceType},
   swar,
 };
-use core::fmt;
+use core::{
+  fmt,
+  ops::{Deref, DerefMut},
+};
 
 /// DNS message section eligible to receive resource records.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -280,12 +283,16 @@ cfg_heap! {
 /// Bounded stack-allocated DNS compression table holding up to `COMP_N`
 /// `(hash, 14-bit offset)` entries.
 ///
-/// Enforces two safety invariants structurally:
+/// Enforces three safety invariants structurally:
 /// 1. Offsets strictly greater than [`MAX_COMPRESSION_OFFSET`] (`0x3FFF`) are
-///    never recorded (preventing silent 14-bit pointer truncation).
+///    never recorded as compression targets (preventing silent 14-bit pointer
+///    truncation; pointers targeting recorded offsets `<= 0x3FFF` remain valid
+///    anywhere in a message up to `65_535` bytes per RFC 1035 §4.1.4).
 /// 2. Lookups byte-verify every candidate against the already-written wire
-///    buffer label-by-label (ASCII case-insensitively via SWAR), preventing
-///    hash-collision corruption.
+///    buffer for exact intended output bytes under the active [`NameCase`],
+///    preventing both hash-collision corruption and silent case changes.
+/// 3. Candidate verification reserves one hop against [`MAX_POINTER_HOPS`] so
+///    the newly emitted pointer never exceeds the decoder's hop ceiling.
 #[derive(Debug, Copy, Clone)]
 pub struct CompressionTable<const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
   entries: [(u64, u16); COMP_N],
@@ -337,11 +344,27 @@ impl<const COMP_N: usize> CompressionTable<COMP_N> {
   }
 
   /// Searches recorded entries for `hash` and byte-verifies each candidate
-  /// against `written` before returning a 14-bit compression target offset.
+  /// against `written` for exact byte equality (preserving ASCII case) and
+  /// hop-budget headroom before returning a 14-bit compression target offset.
   pub fn find_verified(&self, hash: u64, suffix: &[&[u8]], written: &[u8]) -> Option<u16> {
+    self.find_verified_for_case(hash, suffix, written, NameCase::Preserve)
+  }
+
+  /// Searches recorded entries for `hash` and verifies each candidate against
+  /// `written` for exact intended output bytes under `case` and sufficient
+  /// [`MAX_POINTER_HOPS`] headroom before returning a 14-bit target offset.
+  pub fn find_verified_for_case(
+    &self,
+    hash: u64,
+    suffix: &[&[u8]],
+    written: &[u8],
+    case: NameCase,
+  ) -> Option<u16> {
     let entries = self.entries.get(..self.used)?;
     for &(entry_hash, offset) in entries {
-      if entry_hash == hash && wire_matches_suffix(written, usize::from(offset), suffix) {
+      if entry_hash == hash
+        && wire_matches_suffix_for_case(written, usize::from(offset), suffix, case)
+      {
         return Some(offset);
       }
     }
@@ -374,32 +397,118 @@ fn hash_suffix_ci(labels: &[&[u8]]) -> u64 {
   h
 }
 
+/// Returns `true` when wire label `actual` matches the exact intended output
+/// bytes for `expected` under `case`.
+#[inline]
+fn label_matches_for_case(actual: &[u8], expected: &[u8], case: NameCase) -> bool {
+  match case {
+    NameCase::Preserve => actual == expected,
+    NameCase::Lowercase => swar::eq_ascii_lowercase(actual, expected),
+  }
+}
+
 /// Byte-verifies that the wire domain name stored at `offset` in `written`
-/// matches `suffix` label-by-label using RFC 4343 ASCII case-insensitive SWAR
-/// comparison.
-fn wire_matches_suffix(written: &[u8], offset: usize, suffix: &[&[u8]]) -> bool {
+/// expands to `suffix` with exact intended bytes for `case` while leaving at
+/// least one compression pointer hop available for the new pointer.
+fn wire_matches_suffix_for_case(
+  written: &[u8],
+  offset: usize,
+  suffix: &[&[u8]],
+  case: NameCase,
+) -> bool {
   let Ok((nr, _)) = NameRef::try_parse(written, offset) else {
     return false;
   };
-  let mut wire_labels = nr.labels();
+  let mut wire_labels = nr.labels_with_max_hops(MAX_POINTER_HOPS.saturating_sub(1));
   for &expected in suffix {
     match wire_labels.next() {
-      Some(Ok(actual)) if swar::eq_ignore_ascii_case(actual, expected) => {}
+      Some(Ok(actual)) if label_matches_for_case(actual, expected, case) => {}
       _ => return false,
     }
   }
   wire_labels.next().is_none()
 }
 
-/// Opaque snapshot of a [`MessageBuilder`]'s full encode state for atomic
-/// rollback via [`MessageBuilder::checkpoint`] and [`MessageBuilder::restore`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct BuilderCheckpoint {
+/// Internal snapshot of a [`MessageBuilder`]'s encode state.
+#[derive(Copy, Clone)]
+struct BuilderSnapshot {
   cursor: usize,
   header: Header,
   section: Section,
   compression_used: usize,
   has_opt: bool,
+}
+
+/// Borrow-checked atomic rollback scope for a [`MessageBuilder`].
+///
+/// Created by [`MessageBuilder::checkpoint`]. Dereferences to the underlying
+/// [`MessageBuilder`] so callers can append questions, records, or nested
+/// checkpoints normally. Call [`Self::commit`] to keep all writes performed
+/// inside the scope, or [`Self::rollback`] (or drop the checkpoint) to restore
+/// the builder atomically.
+///
+/// Because Rust's borrow checker ties this scope exclusively to the originating
+/// builder and enforces strict LIFO nesting, foreign and stale checkpoints are
+/// impossible at compile time with zero heap allocation and zero atomic state.
+///
+/// [`fmt::Debug`] is redacted and never prints raw output buffer bytes.
+#[must_use = "dropping a BuilderCheckpoint without calling commit() rolls back all writes"]
+pub struct BuilderCheckpoint<'b, 'a, const COMP_N: usize = DEFAULT_COMPRESSION_TABLE> {
+  builder: &'b mut MessageBuilder<'a, COMP_N>,
+  snapshot: BuilderSnapshot,
+  committed: bool,
+}
+
+impl<const COMP_N: usize> fmt::Debug for BuilderCheckpoint<'_, '_, COMP_N> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("BuilderCheckpoint")
+      .field("snapshot_cursor", &self.snapshot.cursor)
+      .field("snapshot_section", &self.snapshot.section)
+      .field("snapshot_compression_used", &self.snapshot.compression_used)
+      .field("snapshot_has_opt", &self.snapshot.has_opt)
+      .field("committed", &self.committed)
+      .finish()
+  }
+}
+
+impl<const COMP_N: usize> BuilderCheckpoint<'_, '_, COMP_N> {
+  /// Commits all writes performed inside this checkpoint scope.
+  #[inline]
+  pub fn commit(mut self) {
+    self.committed = true;
+  }
+
+  /// Explicitly rolls back all writes performed inside this checkpoint scope,
+  /// restoring the builder to the state captured when the checkpoint began.
+  ///
+  /// Equivalent to dropping the checkpoint without calling [`Self::commit`].
+  #[inline]
+  pub fn rollback(self) {}
+}
+
+impl<'a, const COMP_N: usize> Deref for BuilderCheckpoint<'_, 'a, COMP_N> {
+  type Target = MessageBuilder<'a, COMP_N>;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.builder
+  }
+}
+
+impl<const COMP_N: usize> DerefMut for BuilderCheckpoint<'_, '_, COMP_N> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    self.builder
+  }
+}
+
+impl<const COMP_N: usize> Drop for BuilderCheckpoint<'_, '_, COMP_N> {
+  #[inline]
+  fn drop(&mut self) {
+    if !self.committed {
+      self.builder.restore_snapshot(self.snapshot);
+    }
+  }
 }
 
 /// Incremental, zero-allocation DNS wire message encoder writing directly into
@@ -533,11 +642,9 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       .saturating_sub(self.cursor)
   }
 
-  /// Snapshots the builder's full encode state (cursor, header, active
-  /// section, compression-table size, and `OPT` state).
   #[inline]
-  pub const fn checkpoint(&self) -> BuilderCheckpoint {
-    BuilderCheckpoint {
+  const fn snapshot(&self) -> BuilderSnapshot {
+    BuilderSnapshot {
       cursor: self.cursor,
       header: self.header,
       section: self.section,
@@ -546,15 +653,44 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     }
   }
 
-  /// Restores the builder to a prior [`BuilderCheckpoint`], discarding any
-  /// bytes and compression entries recorded after the snapshot.
   #[inline]
-  pub const fn restore(&mut self, cp: BuilderCheckpoint) {
+  const fn restore_snapshot(&mut self, cp: BuilderSnapshot) {
     self.cursor = cp.cursor;
     self.header = cp.header;
     self.section = cp.section;
     self.compression.used = cp.compression_used;
     self.has_opt = cp.has_opt;
+  }
+
+  /// Starts a borrow-checked atomic rollback scope over this builder.
+  ///
+  /// Call [`BuilderCheckpoint::commit`] to keep writes appended through the
+  /// returned guard, or [`BuilderCheckpoint::rollback`] (or drop the guard) to
+  /// restore cursor, header counts, active section, compression entries, and
+  /// `OPT` state atomically.
+  #[inline]
+  pub fn checkpoint(&mut self) -> BuilderCheckpoint<'_, 'a, COMP_N> {
+    let snapshot = self.snapshot();
+    BuilderCheckpoint {
+      builder: self,
+      snapshot,
+      committed: false,
+    }
+  }
+
+  /// Runs `f` inside an atomic checkpoint scope, committing all writes on `Ok`
+  /// and rolling back automatically on `Err`.
+  #[inline]
+  pub fn try_with_checkpoint<T, E, F>(&mut self, f: F) -> Result<T, E>
+  where
+    F: FnOnce(&mut Self) -> Result<T, E>,
+  {
+    let mut tx = self.checkpoint();
+    let res = f(&mut tx);
+    if res.is_ok() {
+      tx.commit();
+    }
+    res
   }
 
   /// Appends a Question entry with a standard [`DnsClass`].
@@ -575,10 +711,10 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     qtype: ResourceType,
     raw_qclass: u16,
   ) -> Result<(), EncodeError> {
-    let cp = self.checkpoint();
+    let cp = self.snapshot();
     let res = self.push_question_inner(name, qtype, raw_qclass);
     if res.is_err() {
-      self.restore(cp);
+      self.restore_snapshot(cp);
     }
     res
   }
@@ -617,10 +753,10 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     rdata: &[u8],
   ) -> Result<(), EncodeError> {
-    let cp = self.checkpoint();
+    let cp = self.snapshot();
     let res = self.push_record_raw_bytes_inner(section, name, rtype, raw_rclass, ttl, rdata);
     if res.is_err() {
-      self.restore(cp);
+      self.restore_snapshot(cp);
     }
     res
   }
@@ -637,6 +773,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     if rdata.len() > usize::from(u16::MAX) {
       return Err(EncodeError::RdataTooLong(rdata.len()));
     }
+    let rtype = ResourceType::from_u16(rtype.to_u16());
     let target_section = section.as_section();
     self.advance_section(target_section)?;
     if rtype == ResourceType::Opt {
@@ -668,6 +805,15 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   /// Finalizes the message by writing the 12-byte header into `out[..12]` and
   /// returns total encoded bytes written.
   pub fn finish(self) -> Result<usize, EncodeError> {
+    if self.cursor > self.out.len() {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        self.cursor,
+        self.out.len(),
+      )));
+    }
+    if self.cursor > MAX_MESSAGE_BYTES {
+      return Err(EncodeError::MessageTooLarge(self.cursor));
+    }
     self.header.write_into(self.out)?;
     Ok(self.cursor)
   }
@@ -770,7 +916,11 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
           break;
         };
         let hash = hash_suffix_ci(suffix);
-        if let Some(off) = self.compression.find_verified(hash, suffix, written) {
+        if let Some(off) =
+          self
+            .compression
+            .find_verified_for_case(hash, suffix, written, self.name_case)
+        {
           suffix_start = i;
           pointer_target = Some(off);
           break;
@@ -1014,29 +1164,31 @@ mod tests {
     q.qname().write_presentation(&mut pres).unwrap();
     assert_eq!(pres.as_str(), "mixed.case.example.");
 
-    // Section order enforcement and manual checkpoint restore.
+    // Section order enforcement and scoped checkpoint rollback.
     let mut big = [0u8; 256];
     let mut b2 = MessageBuilder::<0>::try_new(&mut big, Header::query(1))
       .unwrap()
       .with_compression_mode(CompressionMode::None);
-    let cp = b2.checkpoint();
-    b2.push_record_raw_bytes(
-      RecordSection::Answer,
-      &[b"a.b".as_slice(), b"local".as_slice()],
-      ResourceType::A,
-      DnsClass::In.to_u16(),
-      10,
-      &[127, 0, 0, 1],
-    )
-    .unwrap();
-    assert!(matches!(
-      b2.push_question("late.q.", ResourceType::A, DnsClass::In),
-      Err(EncodeError::SectionOrder(d))
-        if d.current() == Section::Answer && d.attempted() == Section::Question
-    ));
-
-    // Restoring checkpoint allows pushing Questions again cleanly.
-    b2.restore(cp);
+    {
+      let mut cp = b2.checkpoint();
+      debug_probe::assert_withholds_all(&cp, b"local", &["local"]);
+      cp.push_record_raw_bytes(
+        RecordSection::Answer,
+        &[b"a.b".as_slice(), b"local".as_slice()],
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        10,
+        &[127, 0, 0, 1],
+      )
+      .unwrap();
+      assert!(matches!(
+        cp.push_question("late.q.", ResourceType::A, DnsClass::In),
+        Err(EncodeError::SectionOrder(d))
+          if d.current() == Section::Answer && d.attempted() == Section::Question
+      ));
+      // Rolling back checkpoint restores Question section cleanly.
+      cp.rollback();
+    }
     b2.push_question(
       &RawLabels::new([b"raw\x01".as_slice(), b"test".as_slice()]),
       ResourceType::Txt,
@@ -1083,5 +1235,199 @@ mod tests {
       Name::from_ref(q.qname(), NameCase::Preserve).unwrap(),
       owner
     );
+  }
+
+  #[test]
+  fn compression_respects_max_pointer_hops_chain_limit() {
+    // 34 owners with 1..=34 copies of label `a`: builder must cap pointer hops at 32.
+    let mut out = [0u8; 4096];
+    let mut b = MessageBuilder::<33>::try_new(&mut out, Header::query(0x3232)).unwrap();
+    let label_a: [&[u8]; 34] = [b"a".as_slice(); 34];
+    for count in 1..=34usize {
+      b.push_record_raw_bytes(
+        RecordSection::Answer,
+        &label_a[..count],
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        &[192, 0, 2, count as u8],
+      )
+      .unwrap();
+    }
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert_eq!(view.answers().len(), 34);
+    for (idx, rr) in view.answers().enumerate() {
+      let expected_wire_len = (idx + 1) * 2 + 1;
+      assert_eq!(rr.name().validate(), Ok(expected_wire_len));
+    }
+  }
+
+  #[test]
+  fn compression_preserves_requested_name_case_and_enforces_unknown_opt() {
+    let mut out = [0u8; 256];
+    let mut b = MessageBuilder::<32>::try_new(&mut out, Header::query(0x4343)).unwrap();
+    b.push_question("A.Example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    // Preserve mode: must not point `example.` at `Example.`.
+    b.push_question("b.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    // Switch to Lowercase: must not point at `A.Example.`, but can point at `example.`.
+    b.set_name_case(NameCase::Lowercase);
+    b.push_question("A.Example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    b.push_question("C.EXAMPLE.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    let expected = ["A.Example.", "b.example.", "a.example.", "c.example."];
+    for (q, exp) in view.questions().zip(expected) {
+      let mut pres = Rendered::empty();
+      q.qname().write_presentation(&mut pres).unwrap();
+      assert_eq!(pres.as_str(), exp);
+    }
+
+    // ResourceType::Unknown(41) must enforce identical OPT rules as ResourceType::Opt.
+    let mut opt_buf = [0u8; 128];
+    let mut b2 = MessageBuilder::<8>::try_new(&mut opt_buf, Header::query(1)).unwrap();
+    assert_eq!(
+      b2.push_record_raw_bytes(
+        RecordSection::Answer,
+        "",
+        ResourceType::Unknown(41),
+        1232,
+        0,
+        &[],
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Opt))
+    );
+    assert_eq!(
+      b2.push_record_raw_bytes(
+        RecordSection::Additional,
+        "nonroot.example.",
+        ResourceType::Unknown(41),
+        1232,
+        0,
+        &[],
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Opt))
+    );
+    b2.push_record_raw_bytes(
+      RecordSection::Additional,
+      "",
+      ResourceType::Unknown(41),
+      1232,
+      0,
+      &[],
+    )
+    .unwrap();
+    assert_eq!(
+      b2.push_record_raw_bytes(
+        RecordSection::Additional,
+        "",
+        ResourceType::Opt,
+        1232,
+        0,
+        &[],
+      ),
+      Err(EncodeError::DuplicateOpt)
+    );
+    let n2 = b2.finish().unwrap();
+    let v2 = MessageView::try_parse(&opt_buf[..n2]).unwrap();
+    assert!(v2.opt_record().unwrap().is_some());
+  }
+
+  #[test]
+  fn scoped_checkpoints_nested_drop_and_try_with_checkpoint() {
+    let mut out = [0u8; 256];
+    let mut b = MessageBuilder::<16>::try_new(&mut out, Header::query(0x5555)).unwrap();
+    b.push_question("base.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    let base_len = b.len();
+
+    // Dropping a checkpoint without commit rolls back automatically.
+    {
+      let mut cp = b.checkpoint();
+      cp.push_record_raw_bytes(
+        RecordSection::Answer,
+        "drop.example.",
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        &[192, 0, 2, 1],
+      )
+      .unwrap();
+      assert!(cp.len() > base_len);
+    }
+    assert_eq!(b.len(), base_len);
+    assert_eq!(b.header().answer_count(), 0);
+
+    // Nested checkpoint: inner rollback preserves outer writes, outer commit keeps them.
+    {
+      let mut outer = b.checkpoint();
+      outer
+        .push_record_raw_bytes(
+          RecordSection::Answer,
+          "keep.example.",
+          ResourceType::A,
+          DnsClass::In.to_u16(),
+          60,
+          &[192, 0, 2, 2],
+        )
+        .unwrap();
+      let outer_len = outer.len();
+      {
+        let mut inner = outer.checkpoint();
+        inner
+          .push_record_raw_bytes(
+            RecordSection::Answer,
+            "discard.example.",
+            ResourceType::A,
+            DnsClass::In.to_u16(),
+            60,
+            &[192, 0, 2, 3],
+          )
+          .unwrap();
+        inner.rollback();
+      }
+      assert_eq!(outer.len(), outer_len);
+      assert_eq!(outer.header().answer_count(), 1);
+      outer.commit();
+    }
+    assert_eq!(b.header().answer_count(), 1);
+
+    // try_with_checkpoint rolls back on Err and commits on Ok.
+    let err_res: Result<(), &str> = b.try_with_checkpoint(|tx| {
+      tx.push_record_raw_bytes(
+        RecordSection::Answer,
+        "abort.example.",
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        &[192, 0, 2, 4],
+      )
+      .unwrap();
+      Err("abort")
+    });
+    assert_eq!(err_res, Err("abort"));
+    assert_eq!(b.header().answer_count(), 1);
+
+    b.try_with_checkpoint(|tx| {
+      tx.push_record_raw_bytes(
+        RecordSection::Answer,
+        "commit.example.",
+        ResourceType::A,
+        DnsClass::In.to_u16(),
+        60,
+        &[192, 0, 2, 5],
+      )
+    })
+    .unwrap();
+    assert_eq!(b.header().answer_count(), 2);
+
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert_eq!(view.answers().len(), 2);
   }
 }

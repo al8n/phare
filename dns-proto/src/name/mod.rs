@@ -232,11 +232,19 @@ impl<'a> NameRef<'a> {
   /// following compression pointers safely.
   #[inline]
   pub const fn labels(&self) -> NameLabels<'a> {
+    self.labels_with_max_hops(MAX_POINTER_HOPS)
+  }
+
+  /// Returns a fused zero-copy iterator over the non-root labels of this name
+  /// with an explicit compression-pointer hop budget.
+  #[inline]
+  pub(crate) const fn labels_with_max_hops(&self, max_hops: u8) -> NameLabels<'a> {
     NameLabels {
       message: self.message,
       cursor: self.start,
       min_target: self.start,
-      hops_remaining: MAX_POINTER_HOPS,
+      segment_limit: None,
+      hops_remaining: max_hops,
       wire_octets: 1,
       done: false,
     }
@@ -261,13 +269,14 @@ impl<'a> NameRef<'a> {
   pub fn eq_ignore_ascii_case(&self, other: &NameRef<'_>) -> Result<bool, ParseError> {
     let mut a = self.labels();
     let mut b = other.labels();
+    let mut equal = true;
     loop {
       match (a.next(), b.next()) {
-        (None, None) => return Ok(true),
+        (None, None) => return Ok(equal),
         (Some(Err(err)), _) | (_, Some(Err(err))) => return Err(err),
         (Some(Ok(la)), Some(Ok(lb))) => {
-          if !swar::eq_ignore_ascii_case(la, lb) {
-            return Ok(false);
+          if equal && !swar::eq_ignore_ascii_case(la, lb) {
+            equal = false;
           }
         }
         (Some(Ok(_)), None) | (None, Some(Ok(_))) => {
@@ -494,6 +503,7 @@ pub struct NameLabels<'a> {
   message: &'a [u8],
   cursor: u16,
   min_target: u16,
+  segment_limit: Option<u16>,
   hops_remaining: u8,
   wire_octets: u16,
   done: bool,
@@ -518,6 +528,15 @@ impl<'a> NameLabels<'a> {
 
     loop {
       let cur_usize = usize::from(self.cursor);
+      if let Some(limit) = self.segment_limit
+        && cur_usize >= usize::from(limit)
+      {
+        self.done = true;
+        return Some(Err(ParseError::PointerCycle(PointerCycleDetail::new(
+          self.cursor,
+          limit,
+        ))));
+      }
       let Some(&kind) = self.message.get(cur_usize) else {
         self.done = true;
         return Some(Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -539,6 +558,15 @@ impl<'a> NameLabels<'a> {
           }
           let after_len = cur_usize.saturating_add(1);
           let label_end = after_len.saturating_add(len);
+          if let Some(limit) = self.segment_limit
+            && label_end > usize::from(limit)
+          {
+            self.done = true;
+            return Some(Err(ParseError::PointerCycle(PointerCycleDetail::new(
+              self.cursor,
+              limit,
+            ))));
+          }
           let Some(label) = self.message.get(after_len..label_end) else {
             self.done = true;
             return Some(Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -571,11 +599,20 @@ impl<'a> NameLabels<'a> {
           return Some(Ok((len_offset, label)));
         }
         POINTER_TAG => {
+          let after_first = cur_usize.saturating_add(1);
+          if let Some(limit) = self.segment_limit
+            && after_first >= usize::from(limit)
+          {
+            self.done = true;
+            return Some(Err(ParseError::PointerCycle(PointerCycleDetail::new(
+              self.cursor,
+              limit,
+            ))));
+          }
           if self.hops_remaining == 0 {
             self.done = true;
             return Some(Err(ParseError::PointerChainTooLong(MAX_POINTER_HOPS)));
           }
-          let after_first = cur_usize.saturating_add(1);
           let Some(&lo) = self.message.get(after_first) else {
             self.done = true;
             return Some(Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -601,6 +638,7 @@ impl<'a> NameLabels<'a> {
             ))));
           }
           self.hops_remaining = self.hops_remaining.wrapping_sub(1);
+          self.segment_limit = Some(self.min_target);
           self.min_target = target;
           self.cursor = target;
         }
@@ -934,5 +972,43 @@ mod tests {
     let (name, _) = NameRef::try_parse(wire, 0).unwrap();
     debug_probe::assert_withholds_all(&name, wire, &["secret", "example", "com"]);
     debug_probe::assert_withholds_all(&name.labels(), wire, &["secret", "example"]);
+  }
+
+  #[test]
+  fn backward_pointer_overlap_and_eq_error_propagation() {
+    // Label starting at 0 with len 2 consumes [b'a', 0xC0] overlapping the pointer at offset 2.
+    let overlap_payload = [0x02, b'a', 0xC0, 0x00];
+    let (nr, consumed) = NameRef::try_parse(&overlap_payload, 2).unwrap();
+    assert_eq!(consumed, 2);
+    assert!(matches!(nr.validate(), Err(ParseError::PointerCycle(_))));
+
+    // Label at 0..2 ends at 2, where cursor hits the referring segment boundary at offset 2.
+    let overlap_root = [0x01, b'a', 0xC0, 0x00];
+    let (nr2, _) = NameRef::try_parse(&overlap_root, 2).unwrap();
+    assert!(matches!(nr2.validate(), Err(ParseError::PointerCycle(_))));
+
+    // Referenced pointer at offset 2 whose second byte overlaps the referring pointer at offset 3.
+    let overlap_ptr = [0x01, b'a', 0xC0, 0xC0, 0x02];
+    let (nr3, _) = NameRef::try_parse(&overlap_ptr, 3).unwrap();
+    assert!(matches!(nr3.validate(), Err(ParseError::PointerCycle(_))));
+
+    // Valid multi-hop non-overlapping compression continues to succeed.
+    let valid_chain = b"\x01a\x00\x01b\xC0\x00\x01c\xC0\x03";
+    let (good, _) = NameRef::try_parse(valid_chain, 7).unwrap();
+    assert_eq!(good.validate(), Ok(7));
+
+    // Early label mismatch must still drain both names and report malformed pointers.
+    let cyclic = [0x01, b'a', 0xC0, 0x00];
+    let clean = [0x01, b'b', 0x00];
+    let (n_cyc, _) = NameRef::try_parse(&cyclic, 0).unwrap();
+    let (n_ok, _) = NameRef::try_parse(&clean, 0).unwrap();
+    assert!(matches!(
+      n_cyc.eq_ignore_ascii_case(&n_ok),
+      Err(ParseError::PointerCycle(_))
+    ));
+    assert!(matches!(
+      n_ok.eq_ignore_ascii_case(&n_cyc),
+      Err(ParseError::PointerCycle(_))
+    ));
   }
 }

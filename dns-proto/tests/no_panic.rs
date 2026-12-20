@@ -214,8 +214,8 @@ no_panic_shim! {
     b.set_compression_mode(mode);
     b.set_name_case(case);
     let _ = b.push_question(qname, ResourceType::Https, DnsClass::In);
-    let cp = b.checkpoint();
-    let _ = b.push_record_raw_bytes(
+    let mut cp = b.checkpoint();
+    let _ = cp.push_record_raw_bytes(
       RecordSection::Answer,
       &RawLabels::new([raw_label]),
       ResourceType::A,
@@ -223,7 +223,7 @@ no_panic_shim! {
       60,
       rdata,
     );
-    b.restore(cp);
+    cp.rollback();
     let _ = b.push_record_raw_bytes(
       RecordSection::Answer,
       qname,
