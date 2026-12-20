@@ -28,14 +28,14 @@ pub use svcb::{
 use crate::{
   builder::{MessageBuilder, WireName},
   class::{DnsClass, MdnsClass},
-  constants::{MAX_LABELS, MAX_NAME_BYTES},
+  constants::{HEADER_SIZE, MAX_LABELS, MAX_NAME_BYTES},
   edns::OptRef,
   error::{
     BufferTooShortDetail, BufferTooSmallDetail, CanonicalRdataError, EncodeError, ParseError,
     RdlengthOverrunDetail, TrailingRdataDetail,
   },
   name::{NameCase, NameRef},
-  rtype::{CompressionProfile, RdataCompression, ResourceType},
+  rtype::{CompressionProfile, LeadNamesLayout, RdataCompression, ResourceType},
 };
 use ::core::{
   fmt,
@@ -109,6 +109,20 @@ impl WireName for NameInput<'_> {
   }
 }
 
+/// Enclosing-message placement and direction context for `TSIG` validation on a
+/// [`RecordRef`].
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum TsigContext {
+  /// Standalone `RecordRef::try_parse` with no enclosing message header/sections.
+  Standalone,
+  /// Message-backed record that is not the unique final Additional `TSIG`.
+  MessageInvalidPlacement,
+  /// Unique final Additional `TSIG` inside a DNS request (`QR` clear).
+  MessageValidRequest,
+  /// Unique final Additional `TSIG` inside a DNS response (`QR` set).
+  MessageValidResponse,
+}
+
 /// Zero-copy view of one resource record in Answer, Authority, or Additional
 /// sections (RFC 1035 §4.1.3).
 ///
@@ -122,6 +136,7 @@ pub struct RecordRef<'a> {
   ttl: u32,
   rdata_start: u16,
   rdlength: u16,
+  tsig_context: TsigContext,
 }
 
 impl fmt::Debug for RecordRef<'_> {
@@ -140,7 +155,40 @@ impl<'a> RecordRef<'a> {
   /// Parses one resource record starting at `offset` in `message`, returning
   /// `(RecordRef, bytes_consumed)`.
   pub fn try_parse(message: &'a [u8], offset: usize) -> Result<(Self, usize), ParseError> {
-    let (name, name_len) = NameRef::try_parse(message, offset)?;
+    Self::try_parse_with_min_target(message, offset, 0, TsigContext::Standalone)
+  }
+
+  /// Parses one resource record inside a full DNS message where compression
+  /// pointers must target offsets at or after [`HEADER_SIZE`].
+  pub(crate) fn try_parse_in_message(
+    message: &'a [u8],
+    offset: usize,
+  ) -> Result<(Self, usize), ParseError> {
+    Self::try_parse_in_message_with_tsig_context(
+      message,
+      offset,
+      TsigContext::MessageInvalidPlacement,
+    )
+  }
+
+  /// Parses one resource record inside a full DNS message with explicit `TSIG`
+  /// placement and direction context.
+  pub(crate) fn try_parse_in_message_with_tsig_context(
+    message: &'a [u8],
+    offset: usize,
+    tsig_context: TsigContext,
+  ) -> Result<(Self, usize), ParseError> {
+    #[allow(clippy::cast_possible_truncation)]
+    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16, tsig_context)
+  }
+
+  fn try_parse_with_min_target(
+    message: &'a [u8],
+    offset: usize,
+    min_pointer_target: u16,
+    tsig_context: TsigContext,
+  ) -> Result<(Self, usize), ParseError> {
+    let (name, name_len) = NameRef::try_parse_with_min_target(message, offset, min_pointer_target)?;
     let fixed_start = offset.saturating_add(name_len);
     let tail = message.get(fixed_start..).unwrap_or(&[]);
     let Some(&[t0, t1, c0, c1, ttl0, ttl1, ttl2, ttl3, l0, l1]) = tail.first_chunk::<10>() else {
@@ -179,6 +227,7 @@ impl<'a> RecordRef<'a> {
         ttl,
         rdata_start: rdata_start_u16,
         rdlength,
+        tsig_context,
       },
       consumed,
     ))
@@ -235,28 +284,119 @@ impl<'a> RecordRef<'a> {
     self.rdata_start as usize
   }
 
-  /// Parses and validates this record's `RDATA` according to [`Self::rtype`].
+  /// Returns `true` when the base 15-bit class (ignoring mDNS bit 15) is `IN`.
+  #[inline]
+  const fn is_in_class(&self) -> bool {
+    matches!(self.mdns_class().class(), DnsClass::In)
+  }
+
+  /// Parses and validates a `TSIG` record's wire fields (`CLASS` `ANY`, zero
+  /// `TTL`, valid owner key name, unique final Additional placement when
+  /// message-backed, uncompressed `Algorithm Name`, `BADTIME` 6-byte
+  /// `Other Data`, and `QR`-dependent `Error` and `Other Data` constraints per
+  /// RFC 8945 §4.2 and §5.1).
+  pub(crate) fn parse_tsig(&self) -> Result<Tsig<'a>, ParseError> {
+    if self.raw_rclass != DnsClass::Any.to_u16() || self.ttl != 0 {
+      return Err(ParseError::MalformedRdata(ResourceType::Tsig));
+    }
+    let start = usize::from(self.rdata_start);
+    let len = usize::from(self.rdlength);
+    match self.tsig_context {
+      TsigContext::MessageInvalidPlacement => Err(ParseError::MalformedRdata(ResourceType::Tsig)),
+      TsigContext::Standalone => {
+        let _ = self.name.validate()?;
+        Tsig::try_parse(self.message, start, len)
+      }
+      TsigContext::MessageValidRequest => {
+        let _ = self.name.validate()?;
+        let tsig = Tsig::try_parse(self.message, start, len)?;
+        tsig.validate_message_direction(false)?;
+        Ok(tsig)
+      }
+      TsigContext::MessageValidResponse => {
+        let _ = self.name.validate()?;
+        let tsig = Tsig::try_parse(self.message, start, len)?;
+        tsig.validate_message_direction(true)?;
+        Ok(tsig)
+      }
+    }
+  }
+
+  /// Parses and validates this record's `RDATA` according to [`Self::rtype`]
+  /// and [`Self::rclass`].
+  ///
+  /// Internet-only address records (`A`, `AAAA`) are parsed as typed views only
+  /// when the base class is `IN` (including mDNS bit-15 Cache-Flush `IN`);
+  /// other classes (such as Chaos `CH A`) are preserved transparently as
+  /// [`Rdata::Other`] per RFC 3597 §§2–3.
   pub fn rdata_view(&self) -> Result<Rdata<'a>, ParseError> {
     let start = usize::from(self.rdata_start);
     let len = usize::from(self.rdlength);
     let raw = self.rdata();
+    let min_ptr = self.name.min_pointer_target();
+    let is_in = self.is_in_class();
     match self.rtype {
-      ResourceType::A => Ok(Rdata::A(A::try_parse(raw)?)),
-      ResourceType::Aaaa => Ok(Rdata::Aaaa(Aaaa::try_parse(raw)?)),
-      ResourceType::Ns => Ok(Rdata::Ns(Ns::try_parse(self.message, start, len)?)),
-      ResourceType::Cname => Ok(Rdata::Cname(Cname::try_parse(self.message, start, len)?)),
-      ResourceType::Soa => Ok(Rdata::Soa(Soa::try_parse(self.message, start, len)?)),
-      ResourceType::Ptr => Ok(Rdata::Ptr(Ptr::try_parse(self.message, start, len)?)),
+      ResourceType::A if is_in => Ok(Rdata::A(A::try_parse(raw)?)),
+      ResourceType::Aaaa if is_in => Ok(Rdata::Aaaa(Aaaa::try_parse(raw)?)),
+      ResourceType::Ns => Ok(Rdata::Ns(Ns::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Cname => Ok(Rdata::Cname(Cname::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Soa => Ok(Rdata::Soa(Soa::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Ptr => Ok(Rdata::Ptr(Ptr::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
       ResourceType::Hinfo => Ok(Rdata::Hinfo(Hinfo::try_parse(raw)?)),
-      ResourceType::Mx => Ok(Rdata::Mx(Mx::try_parse(self.message, start, len)?)),
+      ResourceType::Mx => Ok(Rdata::Mx(Mx::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
       ResourceType::Txt => Ok(Rdata::Txt(Txt::try_parse(raw)?)),
-      ResourceType::Srv => Ok(Rdata::Srv(Srv::try_parse(self.message, start, len)?)),
-      ResourceType::Dname => Ok(Rdata::Dname(Dname::try_parse(self.message, start, len)?)),
-      ResourceType::Nsec => Ok(Rdata::Nsec(Nsec::try_parse(self.message, start, len)?)),
-      ResourceType::Svcb => Ok(Rdata::Svcb(Svcb::try_parse(self.message, start, len)?)),
-      ResourceType::Https => Ok(Rdata::Https(Svcb::try_parse(self.message, start, len)?)),
+      ResourceType::Srv => Ok(Rdata::Srv(Srv::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Dname => Ok(Rdata::Dname(Dname::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Nsec => Ok(Rdata::Nsec(Nsec::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Svcb if is_in => Ok(Rdata::Svcb(Svcb::try_parse(self.message, start, len)?)),
+      ResourceType::Https if is_in => Ok(Rdata::Https(Svcb::try_parse(self.message, start, len)?)),
       ResourceType::Caa => Ok(Rdata::Caa(Caa::try_parse(raw)?)),
-      ResourceType::Naptr => Ok(Rdata::Naptr(Naptr::try_parse(self.message, start, len)?)),
+      ResourceType::Naptr => Ok(Rdata::Naptr(Naptr::try_parse_with_min_target(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
       ResourceType::Tlsa => Ok(Rdata::Tlsa(Tlsa::try_parse(raw)?)),
       ResourceType::Sshfp => Ok(Rdata::Sshfp(Sshfp::try_parse(raw)?)),
       ResourceType::Ds => Ok(Rdata::Ds(Ds::try_parse(raw)?)),
@@ -264,7 +404,7 @@ impl<'a> RecordRef<'a> {
       ResourceType::Dnskey => Ok(Rdata::Dnskey(Dnskey::try_parse(raw)?)),
       ResourceType::Nsec3 => Ok(Rdata::Nsec3(Nsec3::try_parse(raw)?)),
       ResourceType::Nsec3Param => Ok(Rdata::Nsec3Param(Nsec3Param::try_parse(raw)?)),
-      ResourceType::Tsig => Ok(Rdata::Tsig(Tsig::try_parse(self.message, start, len)?)),
+      ResourceType::Tsig => Ok(Rdata::Tsig(self.parse_tsig()?)),
       ResourceType::Opt => Ok(Rdata::Opt(OptRef::from_record(*self)?)),
       _ => Ok(Rdata::Other(raw)),
     }
@@ -276,30 +416,45 @@ impl<'a> RecordRef<'a> {
   /// Applies the exact compression table for `form.profile()`
   /// (`CompressionProfile::UnicastReceive` per RFC 3597 §4 or
   /// `CompressionProfile::Mdns` per RFC 6762 §18.14), expands eligible embedded
-  /// domain names under `form.case()`, validates `TXT`/`NSEC`/`A`/`AAAA`
-  /// framing, and leaves opaque types verbatim without sniffing `0xC0`.
+  /// domain names under `form.case()`, validates known core RDATA framing,
+  /// and leaves opaque types verbatim without sniffing `0xC0`.
   pub fn write_canonical_rdata_into(
     &self,
     form: CanonicalRdataForm,
     out: &mut [u8],
   ) -> Result<usize, CanonicalRdataError> {
-    let mut sink = SliceSink { buf: out, len: 0 };
+    let mut sink = SliceSink {
+      buf: out,
+      len: 0,
+      overflow: false,
+    };
     self.write_canonical_rdata_sink(form, &mut sink)?;
+    if sink.overflow {
+      return Err(CanonicalRdataError::BufferTooSmall(
+        BufferTooSmallDetail::new(sink.len, out.len()),
+      ));
+    }
     Ok(sink.len)
   }
 
   cfg_heap! {
     /// Expands this record's `RDATA` into self-contained canonical wire form,
     /// appending to `out`.
+    ///
+    /// Leaves `out` unchanged on parse error.
     pub fn write_canonical_rdata_vec(
       &self,
       form: CanonicalRdataForm,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<(), ParseError> {
+      let start_len = out.len();
       let mut sink = VecSink { out };
       match self.write_canonical_rdata_sink(form, &mut sink) {
         Ok(()) => Ok(()),
-        Err(CanonicalRdataError::Parse(err)) => Err(err),
+        Err(CanonicalRdataError::Parse(err)) => {
+          out.truncate(start_len);
+          Err(err)
+        }
         Err(CanonicalRdataError::BufferTooSmall(_)) => Ok(()),
       }
     }
@@ -309,10 +464,11 @@ impl<'a> RecordRef<'a> {
     /// Returns this record's `RDATA` in self-contained canonical wire form as a
     /// [`cower::Cow<'a, [u8], P>`](cower::Cow).
     ///
-    /// Borrows `self.rdata()` directly with zero heap allocation for opaque
-    /// types, validated `A`/`AAAA`/`TXT` records (borrowing static `&[0x00]`
-    /// when normalizing empty `TXT`), and any compressible type whose embedded
-    /// domain names are already uncompressed and already satisfy `form.case()`.
+    /// Borrows `self.rdata()` directly with zero heap allocation whenever
+    /// canonical encoding produces the exact input wire bytes (and borrows
+    /// static `&[0x00]` when normalizing empty `TXT`). Runs the exact same
+    /// validation, class-awareness, and case-folding rules as
+    /// [`Self::write_canonical_rdata_into`].
     pub fn canonical_rdata_to_cower<P>(
       &self,
       form: CanonicalRdataForm,
@@ -323,143 +479,28 @@ impl<'a> RecordRef<'a> {
       <[u8] as cower::ToOwned<P>>::Owned: From<std::vec::Vec<u8>>,
     {
       let raw = self.rdata();
-      match self.rtype {
-        ResourceType::Txt => {
-          let _ = Txt::try_parse(raw)?;
-          if raw.is_empty() && form.normalise_empty_txt() {
-            return Ok(cower::Cow::borrowed(&[0u8]));
-          }
-          return Ok(cower::Cow::borrowed(raw));
-        }
-        ResourceType::A => {
-          let _ = A::try_parse(raw)?;
-          return Ok(cower::Cow::borrowed(raw));
-        }
-        ResourceType::Aaaa => {
-          let _ = Aaaa::try_parse(raw)?;
-          return Ok(cower::Cow::borrowed(raw));
-        }
-        _ => {}
+      if self.rtype == ResourceType::Txt && raw.is_empty() && form.normalise_empty_txt() {
+        return Ok(cower::Cow::borrowed(&[0u8]));
       }
 
-      if self.is_already_canonical(form)? {
+      let mut probe = MatchesRawSink {
+        raw,
+        pos: 0,
+        total_len: 0,
+        matches: true,
+      };
+      match self.write_canonical_rdata_sink(form, &mut probe) {
+        Ok(()) => {}
+        Err(CanonicalRdataError::Parse(err)) => return Err(err),
+        Err(CanonicalRdataError::BufferTooSmall(_)) => {}
+      }
+      if probe.matches && probe.pos == raw.len() {
         return Ok(cower::Cow::borrowed(raw));
       }
 
-      let mut out = std::vec::Vec::new();
+      let mut out = std::vec::Vec::with_capacity(probe.total_len);
       self.write_canonical_rdata_vec(form, &mut out)?;
       Ok(cower::Cow::owned(out.into()))
-    }
-
-    fn is_already_canonical(&self, form: CanonicalRdataForm) -> Result<bool, ParseError> {
-      let name_ok = |name: &NameRef<'_>| {
-        name
-          .as_uncompressed_wire()
-          .is_some_and(|w| form.case() == NameCase::Preserve || !w.iter().any(u8::is_ascii_uppercase))
-      };
-      match self.rtype.rdata_compression(form.profile()) {
-        RdataCompression::Opaque => Ok(true),
-        RdataCompression::LeadNames(layout) => {
-          let rdata_start = usize::from(self.rdata_start);
-          let rdlen = usize::from(self.rdlength);
-          let rdata_end = rdata_start.saturating_add(rdlen);
-          let lead = layout.lead();
-          if lead > rdlen {
-            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-              lead,
-              rdata_start,
-              rdlen,
-            )));
-          }
-          let mut cursor = rdata_start.saturating_add(lead);
-          let mut already = true;
-          for _ in 0..layout.names() {
-            let (name, consumed) = NameRef::try_parse(self.message, cursor)?;
-            let next_cursor = cursor.saturating_add(consumed);
-            if next_cursor > rdata_end {
-              return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-                consumed,
-                cursor,
-                rdata_end.saturating_sub(cursor),
-              )));
-            }
-            if !name_ok(&name) {
-              already = false;
-            }
-            cursor = next_cursor;
-          }
-          let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-          match self.rtype {
-            ResourceType::Nsec => {
-              let _ = TypeBitmap::try_parse(rem)?;
-            }
-            ResourceType::Soa => {
-              if rem.len() < 20 {
-                return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-                  20,
-                  cursor,
-                  rem.len(),
-                )));
-              }
-              if rem.len() > 20 {
-                return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-                  rdlen.saturating_sub(rem.len()).saturating_add(20),
-                  rdlen,
-                )));
-              }
-            }
-            ResourceType::Ns
-            | ResourceType::Cname
-            | ResourceType::Ptr
-            | ResourceType::Dname
-            | ResourceType::Mx
-            | ResourceType::Srv
-              if !rem.is_empty() =>
-            {
-              return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-                cursor.saturating_sub(rdata_start),
-                rdlen,
-              )));
-            }
-            _ => {}
-          }
-          Ok(already)
-        }
-        RdataCompression::Naptr => {
-          let rdata_start = usize::from(self.rdata_start);
-          let rdlen = usize::from(self.rdlength);
-          let rdata_end = rdata_start.saturating_add(rdlen);
-          if rdlen < 4 {
-            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-              4,
-              rdata_start,
-              rdlen,
-            )));
-          }
-          let mut cursor = rdata_start.saturating_add(4);
-          for _ in 0..3 {
-            let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-            let (val, _) = self::core::parse_character_string(rem)?;
-            cursor = cursor.saturating_add(1usize.saturating_add(val.len()));
-          }
-          let (replacement, consumed) = NameRef::try_parse(self.message, cursor)?;
-          let next_cursor = cursor.saturating_add(consumed);
-          if next_cursor > rdata_end {
-            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-              consumed,
-              cursor,
-              rdata_end.saturating_sub(cursor),
-            )));
-          }
-          if next_cursor < rdata_end {
-            return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-              next_cursor.saturating_sub(rdata_start),
-              rdlen,
-            )));
-          }
-          Ok(name_ok(&replacement))
-        }
-      }
     }
   }
 
@@ -469,6 +510,7 @@ impl<'a> RecordRef<'a> {
     sink: &mut S,
   ) -> Result<(), CanonicalRdataError> {
     let raw = self.rdata();
+    let is_in = self.is_in_class();
     match self.rtype {
       ResourceType::Txt => {
         let _ = Txt::try_parse(raw)?;
@@ -478,119 +520,247 @@ impl<'a> RecordRef<'a> {
           sink.write_slice(raw)
         }
       }
-      ResourceType::A => {
+      ResourceType::A if is_in => {
         let _ = A::try_parse(raw)?;
         sink.write_slice(raw)
       }
-      ResourceType::Aaaa => {
+      ResourceType::Aaaa if is_in => {
         let _ = Aaaa::try_parse(raw)?;
         sink.write_slice(raw)
       }
-      _ => match self.rtype.rdata_compression(form.profile()) {
-        RdataCompression::Opaque => sink.write_slice(raw),
-        RdataCompression::LeadNames(layout) => {
-          let rdata_start = usize::from(self.rdata_start);
-          let rdlen = usize::from(self.rdlength);
-          let rdata_end = rdata_start.saturating_add(rdlen);
-          let lead = layout.lead();
-          if lead > rdlen {
-            return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-              BufferTooShortDetail::new(lead, rdata_start, rdlen),
-            )));
-          }
-          let mut cursor = rdata_start.saturating_add(lead);
-          sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
+      ResourceType::Hinfo => {
+        let _ = Hinfo::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Svcb | ResourceType::Https if is_in => {
+        let start = usize::from(self.rdata_start);
+        let len = usize::from(self.rdlength);
+        let _ = Svcb::try_parse(self.message, start, len)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Caa => {
+        let _ = Caa::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Tlsa => {
+        let _ = Tlsa::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Sshfp => {
+        let _ = Sshfp::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Ds => {
+        let _ = Ds::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Dnskey => {
+        let _ = Dnskey::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Nsec3 => {
+        let _ = Nsec3::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Nsec3Param => {
+        let _ = Nsec3Param::try_parse(raw)?;
+        sink.write_slice(raw)
+      }
+      ResourceType::Tsig => {
+        let _ = self.parse_tsig()?;
+        sink.write_slice(raw)
+      }
+      _ => {
+        let layout = Self::known_canonical_layout(self.rtype);
+        let allow_compression = !matches!(
+          self.rtype.rdata_compression(form.profile()),
+          RdataCompression::Opaque
+        );
+        let name_case = self.canonical_name_case(form, allow_compression);
+        match layout {
+          RdataCompression::Opaque => sink.write_slice(raw),
+          RdataCompression::LeadNames(lead_layout) => {
+            let rdata_start = usize::from(self.rdata_start);
+            let rdlen = usize::from(self.rdlength);
+            let rdata_end = rdata_start.saturating_add(rdlen);
+            let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
+            let lead = lead_layout.lead();
+            if lead > rdlen {
+              return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
+                BufferTooShortDetail::new(lead, rdata_start, rdlen),
+              )));
+            }
+            let mut cursor = rdata_start.saturating_add(lead);
+            sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
 
-          let mut name_buf = [0u8; MAX_NAME_BYTES];
-          for _ in 0..layout.names() {
-            let (name, consumed) = NameRef::try_parse(self.message, cursor)?;
+            let mut name_buf = [0u8; MAX_NAME_BYTES];
+            let min_ptr = self.name.min_pointer_target();
+            for _ in 0..lead_layout.names() {
+              let (name, consumed) = if allow_compression {
+                NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?
+              } else {
+                NameRef::try_parse_uncompressed(rdata_prefix, cursor)?
+              };
+              let next_cursor = cursor.saturating_add(consumed);
+              if next_cursor > rdata_end {
+                return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
+                  BufferTooShortDetail::new(consumed, cursor, rdata_end.saturating_sub(cursor)),
+                )));
+              }
+              if let Some(wire) = name.as_uncompressed_wire()
+                && (name_case == NameCase::Preserve || !wire.iter().any(u8::is_ascii_uppercase))
+              {
+                sink.write_slice(wire)?;
+              } else {
+                let expanded_len = name.write_wire_into(&mut name_buf, name_case)?;
+                sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))?;
+              }
+              cursor = next_cursor;
+            }
+
+            let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+            self.validate_lead_names_tail(rdata_start, rdlen, cursor, rem)?;
+            sink.write_slice(rem)
+          }
+          RdataCompression::Naptr => {
+            let rdata_start = usize::from(self.rdata_start);
+            let rdlen = usize::from(self.rdlength);
+            let rdata_end = rdata_start.saturating_add(rdlen);
+            let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
+            if rdlen < 4 {
+              return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
+                BufferTooShortDetail::new(4, rdata_start, rdlen),
+              )));
+            }
+            let mut cursor = rdata_start.saturating_add(4);
+            sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
+
+            // Three `<character-string>` fields: flags, services, regexp.
+            for _ in 0..3 {
+              let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+              let (val, _) = self::core::parse_character_string(rem, cursor)?;
+              let step = 1usize.saturating_add(val.len());
+              let next_cursor = cursor.saturating_add(step);
+              sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))?;
+              cursor = next_cursor;
+            }
+
+            let min_ptr = self.name.min_pointer_target();
+            let (replacement, consumed) = if allow_compression {
+              NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?
+            } else {
+              NameRef::try_parse_uncompressed(rdata_prefix, cursor)?
+            };
             let next_cursor = cursor.saturating_add(consumed);
             if next_cursor > rdata_end {
               return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
                 BufferTooShortDetail::new(consumed, cursor, rdata_end.saturating_sub(cursor)),
               )));
             }
-            let expanded_len = name.write_wire_into(&mut name_buf, form.case())?;
-            sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))?;
-            cursor = next_cursor;
-          }
-
-          let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-          match self.rtype {
-            ResourceType::Nsec => {
-              let _ = TypeBitmap::try_parse(rem)?;
-            }
-            ResourceType::Soa => {
-              if rem.len() < 20 {
-                return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-                  BufferTooShortDetail::new(20, cursor, rem.len()),
-                )));
-              }
-              if rem.len() > 20 {
-                return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-                  TrailingRdataDetail::new(
-                    rdlen.saturating_sub(rem.len()).saturating_add(20),
-                    rdlen,
-                  ),
-                )));
-              }
-            }
-            ResourceType::Ns
-            | ResourceType::Cname
-            | ResourceType::Ptr
-            | ResourceType::Dname
-            | ResourceType::Mx
-            | ResourceType::Srv
-              if !rem.is_empty() =>
-            {
+            if next_cursor < rdata_end {
               return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-                TrailingRdataDetail::new(cursor.saturating_sub(rdata_start), rdlen),
+                TrailingRdataDetail::new(next_cursor.saturating_sub(rdata_start), rdlen),
               )));
             }
-            _ => {}
+            if let Some(wire) = replacement.as_uncompressed_wire()
+              && (name_case == NameCase::Preserve || !wire.iter().any(u8::is_ascii_uppercase))
+            {
+              sink.write_slice(wire)
+            } else {
+              let mut name_buf = [0u8; MAX_NAME_BYTES];
+              let expanded_len = replacement.write_wire_into(&mut name_buf, name_case)?;
+              sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))
+            }
           }
-          sink.write_slice(rem)
         }
-        RdataCompression::Naptr => {
-          let rdata_start = usize::from(self.rdata_start);
-          let rdlen = usize::from(self.rdlength);
-          let rdata_end = rdata_start.saturating_add(rdlen);
-          if rdlen < 4 {
-            return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-              BufferTooShortDetail::new(4, rdata_start, rdlen),
-            )));
-          }
-          let mut cursor = rdata_start.saturating_add(4);
-          sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
+      }
+    }
+  }
 
-          // Three `<character-string>` fields: flags, services, regexp.
-          for _ in 0..3 {
-            let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-            let (val, _) = self::core::parse_character_string(rem)?;
-            let step = 1usize.saturating_add(val.len());
-            let next_cursor = cursor.saturating_add(step);
-            sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))?;
-            cursor = next_cursor;
-          }
+  /// Returns the known embedded-name layout for canonical validation and case
+  /// normalization, independent of whether the active profile allows pointers.
+  #[inline]
+  const fn known_canonical_layout(rtype: ResourceType) -> RdataCompression {
+    match rtype {
+      ResourceType::Rrsig => RdataCompression::LeadNames(LeadNamesLayout::new(18, 1)),
+      _ => match rtype.rdata_compression(CompressionProfile::UnicastReceive) {
+        RdataCompression::Opaque => rtype.rdata_compression(CompressionProfile::Mdns),
+        known => known,
+      },
+    }
+  }
 
-          let (replacement, consumed) = NameRef::try_parse(self.message, cursor)?;
-          let next_cursor = cursor.saturating_add(consumed);
-          if next_cursor > rdata_end {
-            return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-              BufferTooShortDetail::new(consumed, cursor, rdata_end.saturating_sub(cursor)),
-            )));
+  /// Selects embedded-name case conversion for `self.rtype` under `form`.
+  ///
+  /// Separates canonical case folding (RFC 4034 §6.2 as updated by RFC 6840
+  /// §5.1, where `DNAME`, `KX`, and `RRSIG` are lowercased while `NSEC`
+  /// preserves case) from wire compression eligibility.
+  #[inline]
+  const fn canonical_name_case(
+    &self,
+    form: CanonicalRdataForm,
+    allow_compression: bool,
+  ) -> NameCase {
+    match form.case() {
+      NameCase::Preserve => NameCase::Preserve,
+      NameCase::Lowercase => match form.profile() {
+        CompressionProfile::Mdns => {
+          if allow_compression {
+            NameCase::Lowercase
+          } else {
+            NameCase::Preserve
           }
-          if next_cursor < rdata_end {
-            return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-              TrailingRdataDetail::new(next_cursor.saturating_sub(rdata_start), rdlen),
-            )));
+        }
+        CompressionProfile::UnicastEmit | CompressionProfile::UnicastReceive => {
+          if matches!(self.rtype, ResourceType::Nsec) {
+            NameCase::Preserve
+          } else {
+            NameCase::Lowercase
           }
-          let mut name_buf = [0u8; MAX_NAME_BYTES];
-          let expanded_len = replacement.write_wire_into(&mut name_buf, form.case())?;
-          sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))
         }
       },
     }
+  }
+
+  /// Validates tail octets following embedded names for a `LeadNames` layout.
+  fn validate_lead_names_tail(
+    &self,
+    rdata_start: usize,
+    rdlen: usize,
+    cursor: usize,
+    rem: &[u8],
+  ) -> Result<(), ParseError> {
+    match self.rtype {
+      ResourceType::Nsec => {
+        let _ = TypeBitmap::try_parse(rem)?;
+      }
+      ResourceType::Soa => {
+        if rem.len() < 20 {
+          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+            20,
+            cursor,
+            rem.len(),
+          )));
+        }
+        if rem.len() > 20 {
+          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+            rdlen.saturating_sub(rem.len()).saturating_add(20),
+            rdlen,
+          )));
+        }
+      }
+      // SIG/RRSIG (signature tail) and NXT (legacy bitmap tail) carry variable trailing fields.
+      ResourceType::Sig | ResourceType::Rrsig | ResourceType::Nxt => {}
+      // All other recognized LeadNames layouts end immediately after their names.
+      _ if !rem.is_empty() => {
+        return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
+          cursor.saturating_sub(rdata_start),
+          rdlen,
+        )));
+      }
+      _ => {}
+    }
+    Ok(())
   }
 }
 
@@ -601,23 +771,25 @@ trait CanonicalSink {
 struct SliceSink<'a> {
   buf: &'a mut [u8],
   len: usize,
+  overflow: bool,
 }
 
 impl CanonicalSink for SliceSink<'_> {
   #[inline]
   fn write_slice(&mut self, bytes: &[u8]) -> Result<(), CanonicalRdataError> {
     let Some(end) = self.len.checked_add(bytes.len()) else {
-      return Err(CanonicalRdataError::BufferTooSmall(
-        BufferTooSmallDetail::new(usize::MAX, self.buf.len()),
-      ));
+      self.len = usize::MAX;
+      self.overflow = true;
+      return Ok(());
     };
-    let Some(dst) = self.buf.get_mut(self.len..end) else {
-      return Err(CanonicalRdataError::BufferTooSmall(
-        BufferTooSmallDetail::new(end, self.buf.len()),
-      ));
-    };
-    if dst.len() == bytes.len() {
-      dst.copy_from_slice(bytes);
+    if !self.overflow {
+      if let Some(dst) = self.buf.get_mut(self.len..end) {
+        if dst.len() == bytes.len() {
+          dst.copy_from_slice(bytes);
+        }
+      } else {
+        self.overflow = true;
+      }
     }
     self.len = end;
     Ok(())
@@ -633,6 +805,36 @@ cfg_heap! {
     #[inline]
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), CanonicalRdataError> {
       self.out.extend_from_slice(bytes);
+      Ok(())
+    }
+  }
+}
+
+cfg_cower_heap! {
+  struct MatchesRawSink<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    total_len: usize,
+    matches: bool,
+  }
+
+  impl CanonicalSink for MatchesRawSink<'_> {
+    #[inline]
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), CanonicalRdataError> {
+      self.total_len = self.total_len.saturating_add(bytes.len());
+      if self.matches {
+        let Some(end) = self.pos.checked_add(bytes.len()) else {
+          self.matches = false;
+          return Ok(());
+        };
+        if let Some(expected) = self.raw.get(self.pos..end)
+          && (::core::ptr::eq(expected, bytes) || expected == bytes)
+        {
+          self.pos = end;
+        } else {
+          self.matches = false;
+        }
+      }
       Ok(())
     }
   }
@@ -942,10 +1144,22 @@ impl<'a> SrvWrite<'a> {
 }
 
 /// Builder input for an `NSEC` resource record.
-#[derive(Debug, Copy, Clone)]
+///
+/// [`fmt::Debug`] is bounded and redacted, reporting only `next_domain`
+/// metadata and `types_len`.
+#[derive(Copy, Clone)]
 pub struct NsecWrite<'a> {
   next_domain: NameInput<'a>,
   types: &'a [ResourceType],
+}
+
+impl fmt::Debug for NsecWrite<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NsecWrite")
+      .field("next_domain", &self.next_domain)
+      .field("types_len", &self.types.len())
+      .finish()
+  }
 }
 
 impl<'a> NsecWrite<'a> {
@@ -1014,6 +1228,51 @@ pub enum RdataWrite<'a> {
   Tsig(TsigWrite<'a>),
   /// Pre-encoded opaque `RDATA` bytes verbatim.
   Raw(&'a [u8]),
+}
+
+impl RdataWrite<'_> {
+  /// Returns the normalized [`ResourceType`] required for this typed variant,
+  /// or `None` for [`Self::Raw`].
+  #[inline]
+  pub(crate) const fn expected_rtype(&self) -> Option<ResourceType> {
+    match self {
+      Self::A(_) => Some(ResourceType::A),
+      Self::Aaaa(_) => Some(ResourceType::Aaaa),
+      Self::Ns(_) => Some(ResourceType::Ns),
+      Self::Cname(_) => Some(ResourceType::Cname),
+      Self::Soa(_) => Some(ResourceType::Soa),
+      Self::Ptr(_) => Some(ResourceType::Ptr),
+      Self::Hinfo(_) => Some(ResourceType::Hinfo),
+      Self::Mx(_) => Some(ResourceType::Mx),
+      Self::Txt(_) => Some(ResourceType::Txt),
+      Self::Srv(_) => Some(ResourceType::Srv),
+      Self::Dname(_) => Some(ResourceType::Dname),
+      Self::Nsec(_) => Some(ResourceType::Nsec),
+      Self::Svcb(_) => Some(ResourceType::Svcb),
+      Self::Https(_) => Some(ResourceType::Https),
+      Self::Caa(_) => Some(ResourceType::Caa),
+      Self::Naptr(_) => Some(ResourceType::Naptr),
+      Self::Tlsa(_) => Some(ResourceType::Tlsa),
+      Self::Sshfp(_) => Some(ResourceType::Sshfp),
+      Self::Ds(_) => Some(ResourceType::Ds),
+      Self::Rrsig(_) => Some(ResourceType::Rrsig),
+      Self::Dnskey(_) => Some(ResourceType::Dnskey),
+      Self::Nsec3(_) => Some(ResourceType::Nsec3),
+      Self::Nsec3Param(_) => Some(ResourceType::Nsec3Param),
+      Self::Tsig(_) => Some(ResourceType::Tsig),
+      Self::Raw(_) => None,
+    }
+  }
+
+  /// Returns `true` when this typed variant is defined only for the Internet
+  /// (`IN`) class (allowing mDNS bit-15 Cache-Flush on `IN`).
+  #[inline]
+  pub(crate) const fn requires_in_class(&self) -> bool {
+    matches!(
+      self,
+      Self::A(_) | Self::Aaaa(_) | Self::Svcb(_) | Self::Https(_)
+    )
+  }
 }
 
 impl fmt::Debug for RdataWrite<'_> {
@@ -1461,14 +1720,775 @@ mod tests {
     assert!(m_srv.target().as_uncompressed_wire().is_none());
   }
 
+  #[test]
+  fn typed_builder_rejects_mismatched_rdata_and_canonical_reports_exact_size_and_trailing() {
+    // Mismatched ResourceType vs typed RdataWrite variant must fail before writing.
+    let mut out = [0u8; 128];
+    let mut b = MessageBuilder::<8>::try_new(&mut out, Header::query(42)).unwrap();
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "a.example.",
+        ResourceType::A,
+        DnsClass::In,
+        60,
+        &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::A))
+    );
+    assert_eq!(b.len(), 12);
+    assert_eq!(b.header().answer_count(), 0);
+
+    // Explicit Raw remains allowed for any non-OPT type, and Unknown(1) normalizes to A.
+    b.push_record(
+      RecordSection::Answer,
+      "a.example.",
+      ResourceType::Unknown(1),
+      DnsClass::In,
+      60,
+      &RdataWrite::A(Ipv4Addr::LOCALHOST),
+    )
+    .unwrap();
+    assert_eq!(b.header().answer_count(), 1);
+
+    // NsecWrite Debug must stay bounded regardless of slice length.
+    let many = [ResourceType::A; 1024];
+    let nw = NsecWrite::new("secret.example.".into(), &many);
+    let dbg_str = crate::debug_probe::Rendered::new(format_args!("{nw:?}"));
+    assert!(dbg_str.as_str().contains("types_len: 1024"));
+    assert!(!dbg_str.as_str().contains("secret"));
+
+    // Fixed-layout LeadNames (e.g. RP = 17, MINFO = 14, AFSDB = 18, RT = 21, KX = 36, PX = 26)
+    // must reject trailing bytes under canonicalization.
+    let mut rp_msg = [0u8; 64];
+    let mut rb = MessageBuilder::<8>::try_new(&mut rp_msg, Header::query(1)).unwrap();
+    rb.push_record_raw_bytes(
+      RecordSection::Answer,
+      "rp.example.",
+      ResourceType::Rp,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0xFF],
+    )
+    .unwrap();
+    let rn = rb.finish().unwrap();
+    let rview = MessageView::try_parse(&rp_msg[..rn]).unwrap();
+    let rp_rr = rview.answers().next().unwrap();
+    let mut canon_buf = [0u8; 32];
+    assert!(matches!(
+      rp_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut canon_buf),
+      Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(_)))
+    ));
+    assert!(matches!(
+      rp_rr.write_canonical_rdata_into(CanonicalRdataForm::MDNS_AS_SENT, &mut canon_buf),
+      Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(_)))
+    ));
+
+    // Exact capacity reporting on too-small buffer: 22-byte SOA into 0-byte slice reports 22.
+    let mut soa_msg = [0u8; 96];
+    let mut sb = MessageBuilder::<8>::try_new(&mut soa_msg, Header::query(2)).unwrap();
+    sb.push_record(
+      RecordSection::Answer,
+      "soa.example.",
+      ResourceType::Soa,
+      DnsClass::In,
+      60,
+      &RdataWrite::Soa(SoaWrite::new(
+        ".".into(),
+        ".".into(),
+        Serial::new(1),
+        2,
+        3,
+        4,
+        5,
+      )),
+    )
+    .unwrap();
+    let sn = sb.finish().unwrap();
+    let sview = MessageView::try_parse(&soa_msg[..sn]).unwrap();
+    let soa_rr = sview.answers().next().unwrap();
+    let mut empty = [0u8; 0];
+    assert_eq!(
+      soa_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut empty),
+      Err(CanonicalRdataError::BufferTooSmall(
+        BufferTooSmallDetail::new(22, 0)
+      ))
+    );
+    let mut exact = [0u8; 22];
+    assert_eq!(
+      soa_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut exact),
+      Ok(22)
+    );
+  }
+
+  #[test]
+  fn unicast_canonical_validates_dname_nsec_hinfo_and_diagnostics() {
+    // Unicast canonical DNAME must reject packet-relative pointers and trailing bytes.
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(1)).unwrap();
+    b.push_question("target.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "d.example.",
+      ResourceType::Dname,
+      DnsClass::In.to_u16(),
+      60,
+      &[0xC0, 0x0C],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "n.example.",
+      ResourceType::Nsec,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0x01, 0x00],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "h.example.",
+      ResourceType::Hinfo,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0xFF],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "mx.example.",
+      ResourceType::Mx,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x0A, 0x00, 0xFF],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "srv.example.",
+      ResourceType::Srv,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0xFF],
+    )
+    .unwrap();
+    let valid_dname = b"\x03FOO\x00";
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "d2.example.",
+      ResourceType::Dname,
+      DnsClass::In.to_u16(),
+      60,
+      valid_dname,
+    )
+    .unwrap();
+    let valid_nsec = b"\x03BAR\x00\x00\x01\x40";
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "n2.example.",
+      ResourceType::Nsec,
+      DnsClass::In.to_u16(),
+      60,
+      valid_nsec,
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let dname_rr = ans.next().unwrap();
+    let nsec_rr = ans.next().unwrap();
+    let hinfo_rr = ans.next().unwrap();
+    let mx_rr = ans.next().unwrap();
+    let srv_rr = ans.next().unwrap();
+    let valid_dname_rr = ans.next().unwrap();
+    let valid_nsec_rr = ans.next().unwrap();
+
+    let mut out = [0u8; 64];
+    assert!(matches!(
+      dname_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    assert!(matches!(
+      nsec_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::MalformedTypeBitmap(
+        _
+      )))
+    ));
+    assert!(matches!(
+      hinfo_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(d)))
+        if d.expected() == 2 && d.actual() == 3
+    ));
+    assert_eq!(
+      valid_dname_rr
+        .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+        .unwrap(),
+      valid_dname.len()
+    );
+    assert_eq!(&out[..valid_dname.len()], b"\x03foo\x00");
+    assert_eq!(
+      valid_nsec_rr
+        .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+        .unwrap(),
+      valid_nsec.len()
+    );
+    assert_eq!(&out[..valid_nsec.len()], valid_nsec);
+    assert_eq!(
+      valid_nsec_rr
+        .write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out)
+        .unwrap(),
+      valid_nsec.len()
+    );
+    assert_eq!(&out[..valid_nsec.len()], b"\x03bar\x00\x00\x01\x40");
+    assert!(matches!(
+      mx_rr.rdata_view(),
+      Err(ParseError::TrailingRdata(d)) if d.expected() == 3 && d.actual() == 4
+    ));
+    assert!(matches!(
+      srv_rr.rdata_view(),
+      Err(ParseError::TrailingRdata(d)) if d.expected() == 7 && d.actual() == 8
+    ));
+
+    // Truncated second character-string reports exact offset 3 (not 1).
+    assert!(matches!(
+      Txt::try_parse(&[1, b'X', 2, b'Y']),
+      Err(ParseError::BufferTooShort(d)) if d.needed() == 2 && d.at() == 3 && d.have() == 1
+    ));
+
+    // CompressionTable Debug is bounded regardless of COMP_N.
+    let big_tbl = crate::builder::CompressionTable::<1024>::new();
+    let dbg_str = crate::debug_probe::Rendered::new(format_args!("{big_tbl:?}"));
+    assert_eq!(
+      dbg_str.as_str(),
+      "CompressionTable { used: 0, capacity: 1024 }"
+    );
+  }
+
+  #[test]
+  fn opaque_canonical_validates_all_known_name_layouts_across_profiles() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(2)).unwrap();
+    b.push_question("target.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "m1.example.",
+      ResourceType::Minfo,
+      DnsClass::In.to_u16(),
+      60,
+      &[0xC0, 0x0C, 0x00],
+    )
+    .unwrap();
+    let valid_minfo = b"\x01A\x00\x01B\x00";
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "m2.example.",
+      ResourceType::Minfo,
+      DnsClass::In.to_u16(),
+      60,
+      valid_minfo,
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "rp.example.",
+      ResourceType::Rp,
+      DnsClass::In.to_u16(),
+      60,
+      &[0xC0, 0x0C, 0x00],
+    )
+    .unwrap();
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "naptr.example.",
+      ResourceType::Naptr,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x0A, 0x00, 0x14, 0x00, 0x00, 0x00, 0xC0, 0x0C],
+    )
+    .unwrap();
+    let private_raw = &[0xC0, 0x0C];
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "priv.example.",
+      ResourceType::Unknown(65280),
+      DnsClass::In.to_u16(),
+      60,
+      private_raw,
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let minfo_bad = ans.next().unwrap();
+    let minfo_ok = ans.next().unwrap();
+    let rp_bad = ans.next().unwrap();
+    let naptr_bad = ans.next().unwrap();
+    let priv_rr = ans.next().unwrap();
+
+    let emit_form =
+      CanonicalRdataForm::new(CompressionProfile::UnicastEmit, NameCase::Lowercase, false);
+    let mut out = [0u8; 64];
+    assert!(matches!(
+      minfo_bad.write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    assert_eq!(
+      minfo_ok
+        .write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out)
+        .unwrap(),
+      valid_minfo.len()
+    );
+    assert_eq!(&out[..valid_minfo.len()], valid_minfo);
+    assert!(matches!(
+      rp_bad.write_canonical_rdata_into(emit_form, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    assert!(matches!(
+      naptr_bad.write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    for form in [
+      CanonicalRdataForm::UNICAST_CANONICAL,
+      CanonicalRdataForm::MDNS_FOLDED,
+      emit_form,
+    ] {
+      let written = priv_rr.write_canonical_rdata_into(form, &mut out).unwrap();
+      assert_eq!(&out[..written], private_raw);
+    }
+  }
+
+  #[test]
+  fn message_derived_names_reject_pointers_into_dns_header() {
+    // Direct CNAME pointer into transaction ID at offset 0.
+    let direct_msg: [u8; 27] = [
+      0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x61, 0x00,
+      0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x00,
+    ];
+    let view = MessageView::try_parse(&direct_msg).unwrap();
+    let rr = view.answers().next().unwrap();
+    let Rdata::Cname(cname) = rr.rdata_view().unwrap() else {
+      panic!("expected CNAME");
+    };
+    assert_eq!(
+      cname.target().validate(),
+      Err(ParseError::PointerIntoHeader(0))
+    );
+
+    let mut out = [0u8; 64];
+    assert_eq!(
+      rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::PointerIntoHeader(0)))
+    );
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    {
+      let mut vec_out = std::vec::Vec::new();
+      assert_eq!(
+        rr.write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut vec_out),
+        Err(ParseError::PointerIntoHeader(0))
+      );
+      assert!(vec_out.is_empty());
+    }
+
+    // Chained pointer: second answer CNAME -> first answer RDATA (offset 25) -> header offset 5.
+    let chained_msg: [u8; 42] = [
+      0x02, 0x41, 0x80, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+      // Answer 1 at 12: owner `a.` (12..15), CNAME, RDATA at 25: `0xC0 0x05`
+      0x01, 0x61, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x05,
+      // Answer 2 at 27: owner `b.` (27..30), CNAME, RDATA at 40: `0xC0 0x19` (offset 25)
+      0x01, 0x62, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x19,
+    ];
+    let cview = MessageView::try_parse(&chained_msg).unwrap();
+    let rr2 = cview.answers().nth(1).unwrap();
+    let Rdata::Cname(cname2) = rr2.rdata_view().unwrap() else {
+      panic!("expected CNAME");
+    };
+    assert_eq!(
+      cname2.target().validate(),
+      Err(ParseError::PointerIntoHeader(5))
+    );
+    assert_eq!(
+      rr2.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::PointerIntoHeader(5)))
+    );
+
+    // Valid offset-12 pointer continues to work cleanly.
+    let valid_msg: [u8; 27] = [
+      0x12, 0x34, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x61, 0x00,
+      0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x0C,
+    ];
+    let vview = MessageView::try_parse(&valid_msg).unwrap();
+    let vrr = vview.answers().next().unwrap();
+    let n = vrr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..n], b"\x01a\x00");
+  }
+
+  #[test]
+  fn unicast_canonical_lowercases_dname_kx_rrsig_and_preserves_nsec_case() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(7)).unwrap();
+    b.push_question("target.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    // Mixed-case DNAME.
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "d.example.",
+      ResourceType::Dname,
+      DnsClass::In.to_u16(),
+      60,
+      b"\x01A\x00",
+    )
+    .unwrap();
+    // Mixed-case KX (pref 0x000A + KX1.).
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "k.example.",
+      ResourceType::Kx,
+      DnsClass::In.to_u16(),
+      60,
+      b"\x00\x0A\x03KX1\x00",
+    )
+    .unwrap();
+    // Compressed KX must still be rejected under UNICAST_CANONICAL.
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "kb.example.",
+      ResourceType::Kx,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x0A, 0xC0, 0x0C],
+    )
+    .unwrap();
+    // Mixed-case RRSIG (18B fixed + EXAMPLE. + 2B sig tail).
+    let mut rrsig_raw = [0u8; 29];
+    rrsig_raw[0] = 0x00;
+    rrsig_raw[1] = 0x01;
+    rrsig_raw[18..27].copy_from_slice(b"\x07EXAMPLE\x00");
+    rrsig_raw[27..29].copy_from_slice(&[0xDE, 0xAD]);
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "s.example.",
+      ResourceType::Rrsig,
+      DnsClass::In.to_u16(),
+      60,
+      &rrsig_raw,
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let dname_rr = ans.next().unwrap();
+    let kx_rr = ans.next().unwrap();
+    let kx_bad_rr = ans.next().unwrap();
+    let rrsig_rr = ans.next().unwrap();
+
+    let mut out = [0u8; 64];
+    let dn = dname_rr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..dn], b"\x01a\x00");
+
+    let kn = kx_rr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..kn], b"\x00\x0A\x03kx1\x00");
+
+    assert!(matches!(
+      kx_bad_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+
+    let mut expected_rrsig = rrsig_raw;
+    expected_rrsig[18..27].copy_from_slice(b"\x07example\x00");
+    let sn = rrsig_rr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..sn], &expected_rrsig);
+
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    {
+      let mut v = std::vec::Vec::new();
+      dname_rr
+        .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut v)
+        .unwrap();
+      assert_eq!(v.as_slice(), b"\x01a\x00");
+      v.clear();
+      kx_rr
+        .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut v)
+        .unwrap();
+      assert_eq!(v.as_slice(), b"\x00\x0A\x03kx1\x00");
+      v.clear();
+      rrsig_rr
+        .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut v)
+        .unwrap();
+      assert_eq!(v.as_slice(), &expected_rrsig);
+    }
+  }
+
+  #[test]
+  fn address_records_are_class_aware_across_parse_canonical_and_encode() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(9)).unwrap();
+
+    // Typed A/AAAA under non-IN classes must be rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "x.example.",
+        ResourceType::A,
+        DnsClass::Ch,
+        60,
+        &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 1)),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::A))
+    );
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "x.example.",
+        ResourceType::Aaaa,
+        DnsClass::Ch,
+        60,
+        &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Aaaa))
+    );
+
+    // Raw CH A (`x.` + 16-bit Chaos address 0x1234) and raw CH AAAA are allowed.
+    let ch_a = b"\x01x\x00\x12\x34";
+    b.push_record(
+      RecordSection::Answer,
+      "x.example.",
+      ResourceType::A,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_a),
+    )
+    .unwrap();
+    let ch_aaaa = b"\xAA\xBB";
+    b.push_record(
+      RecordSection::Answer,
+      "x6.example.",
+      ResourceType::Aaaa,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_aaaa),
+    )
+    .unwrap();
+    // Ordinary IN A and mDNS cache-flush IN A/AAAA still work cleanly.
+    b.push_record(
+      RecordSection::Answer,
+      "v4.example.",
+      ResourceType::A,
+      DnsClass::In,
+      60,
+      &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 1)),
+    )
+    .unwrap();
+    b.push_record_raw(
+      RecordSection::Answer,
+      "mdns.local.",
+      ResourceType::A,
+      DnsClass::In.with_mdns_bit(true),
+      120,
+      &RdataWrite::A(Ipv4Addr::new(192, 0, 2, 2)),
+    )
+    .unwrap();
+    b.push_record_raw(
+      RecordSection::Answer,
+      "mdns6.local.",
+      ResourceType::Aaaa,
+      DnsClass::In.with_mdns_bit(true),
+      120,
+      &RdataWrite::Aaaa(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let rr_ch_a = ans.next().unwrap();
+    let rr_ch_aaaa = ans.next().unwrap();
+    let rr_in_a = ans.next().unwrap();
+    let rr_mdns_a = ans.next().unwrap();
+    let rr_mdns_aaaa = ans.next().unwrap();
+
+    assert!(matches!(
+      rr_ch_a.rdata_view().unwrap(),
+      Rdata::Other(raw) if raw == ch_a
+    ));
+    assert!(matches!(
+      rr_ch_aaaa.rdata_view().unwrap(),
+      Rdata::Other(raw) if raw == ch_aaaa
+    ));
+
+    let mut out = [0u8; 32];
+    let wn = rr_ch_a
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..wn], ch_a);
+    let wn6 = rr_ch_aaaa
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..wn6], ch_aaaa);
+
+    assert!(matches!(
+      rr_in_a.rdata_view().unwrap(),
+      Rdata::A(a) if a.addr() == Ipv4Addr::new(192, 0, 2, 1)
+    ));
+    assert!(matches!(
+      rr_mdns_a.rdata_view().unwrap(),
+      Rdata::A(a) if a.addr() == Ipv4Addr::new(192, 0, 2, 2)
+    ));
+    assert!(matches!(
+      rr_mdns_aaaa.rdata_view().unwrap(),
+      Rdata::Aaaa(a) if a.addr() == Ipv6Addr::LOCALHOST
+    ));
+  }
+
+  #[test]
+  fn modern_and_dnssec_class_canonical_and_builder_guards() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(11)).unwrap();
+
+    // Non-IN typed SVCB/HTTPS rejected; AliasMode with non-empty params rejected.
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "svc.example.",
+        ResourceType::Svcb,
+        DnsClass::Ch,
+        60,
+        &RdataWrite::Svcb(SvcbWrite::alias("target.example.".into())),
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Svcb))
+    );
+    assert!(matches!(
+      b.push_record(
+        RecordSection::Answer,
+        "svc.example.",
+        ResourceType::Https,
+        DnsClass::In,
+        60,
+        &RdataWrite::Https(SvcbWrite::new(
+          0,
+          "target.example.".into(),
+          &[SvcParamWrite::Port(443)],
+        )),
+      ),
+      Err(EncodeError::InvalidSvcParam(d))
+        if d.reason() == crate::error::SvcParamErrorReason::InvalidValue
+    ));
+    // Over-long CAA tag reports TagTooLong, and CaaWrite Debug is bounded/redacted.
+    let long_tag_bytes = [b'a'; 256];
+    let long_tag = ::core::str::from_utf8(&long_tag_bytes).unwrap();
+    let cw = CaaWrite::new(true, long_tag, b"ca");
+    let dbg = debug_probe::Rendered::new(format_args!("{cw:?}"));
+    assert_eq!(
+      dbg.as_str(),
+      "CaaWrite { critical: true, tag_len: 256, value_len: 2 }"
+    );
+    assert_eq!(
+      b.push_record(
+        RecordSection::Answer,
+        "caa.example.",
+        ResourceType::Caa,
+        DnsClass::In,
+        60,
+        &RdataWrite::Caa(cw),
+      ),
+      Err(EncodeError::InvalidCaa(
+        crate::error::CaaErrorReason::TagTooLong
+      ))
+    );
+
+    // Non-IN raw SVCB is preserved as Other and verbatim in canonical output;
+    // malformed IN HTTPS (compressed target) is rejected in canonical output.
+    let ch_svcb = b"\x00\x01\xC0\x00";
+    b.push_record(
+      RecordSection::Answer,
+      "ch.example.",
+      ResourceType::Svcb,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_svcb),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "bad-https.example.",
+      ResourceType::Https,
+      DnsClass::In,
+      60,
+      &RdataWrite::Raw(&[0x00, 0x01, 0xC0, 0x0C]),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "bad-naptr.example.",
+      ResourceType::Naptr,
+      DnsClass::In,
+      60,
+      &RdataWrite::Raw(&[0x00, 0x0A, 0x00, 0x14, 0x00, 0x00, 0x00, 0xC0, 0x00]),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let rr_ch_svcb = ans.next().unwrap();
+    let rr_bad_https = ans.next().unwrap();
+    let rr_bad_naptr = ans.next().unwrap();
+
+    assert!(matches!(
+      rr_ch_svcb.rdata_view().unwrap(),
+      Rdata::Other(raw) if raw == ch_svcb
+    ));
+    let mut out = [0u8; 64];
+    let wn = rr_ch_svcb
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..wn], ch_svcb);
+
+    assert!(matches!(
+      rr_bad_https.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+    let Rdata::Naptr(naptr) = rr_bad_naptr.rdata_view().unwrap() else {
+      panic!("expected NAPTR");
+    };
+    assert_eq!(
+      naptr.replacement().validate(),
+      Err(ParseError::PointerIntoHeader(0))
+    );
+    assert_eq!(
+      rr_bad_naptr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::PointerIntoHeader(0)))
+    );
+  }
+
   #[cfg(all(
     feature = "cower",
     any(feature = "std", feature = "alloc", feature = "no-atomic")
   ))]
   #[test]
   fn canonical_rdata_to_cower_borrows_when_already_canonical() {
-    // 1. Opaque / A / empty TXT normalized -> borrowed zero-alloc.
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     let mut b = MessageBuilder::<16>::try_new(&mut buf, Header::query(90))
       .unwrap()
       .with_compression_mode(CompressionMode::Unicast);
@@ -1508,6 +2528,46 @@ mod tests {
       &RdataWrite::Mx(MxWrite::new(10, "mail.example.com.".into())),
     )
     .unwrap();
+    let ch_a = b"\x01x\x00\x12\x34";
+    b.push_record(
+      RecordSection::Answer,
+      "ch.example.",
+      ResourceType::A,
+      DnsClass::Ch,
+      60,
+      &RdataWrite::Raw(ch_a),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "dname.example.",
+      ResourceType::Dname,
+      DnsClass::In,
+      60,
+      &RdataWrite::Dname("Target.EXAMPLE.com.".into()),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "nsec.example.",
+      ResourceType::Nsec,
+      DnsClass::In,
+      60,
+      &RdataWrite::Nsec(NsecWrite::new(
+        "Next.EXAMPLE.com.".into(),
+        &[ResourceType::A],
+      )),
+    )
+    .unwrap();
+    b.push_record(
+      RecordSection::Answer,
+      "bad-https.example.",
+      ResourceType::Https,
+      DnsClass::In,
+      60,
+      &RdataWrite::Raw(&[0x00, 0x01, 0xC0, 0x0C]),
+    )
+    .unwrap();
     let n = b.finish().unwrap();
 
     let view = MessageView::try_parse(&buf[..n]).unwrap();
@@ -1545,5 +2605,50 @@ mod tests {
       .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut vec)
       .unwrap();
     assert_eq!(mx_cow.as_ref(), vec.as_slice());
+
+    // Non-IN CH A borrows verbatim without applying IN 4-byte validation.
+    let ch_a_rr = ans.next().unwrap();
+    let ch_a_cow = ch_a_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL)
+      .unwrap();
+    assert!(ch_a_cow.is_borrowed());
+    assert_eq!(ch_a_cow.as_ref(), ch_a);
+
+    // Mixed-case DNAME under UNICAST_CANONICAL lowercases (owned, RFC 4034 §6.2).
+    let dname_rr = ans.next().unwrap();
+    let dname_cow = dname_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL)
+      .unwrap();
+    assert!(dname_cow.is_owned());
+    let mut dname_vec = std::vec::Vec::new();
+    dname_rr
+      .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut dname_vec)
+      .unwrap();
+    assert_eq!(dname_cow.as_ref(), dname_vec.as_slice());
+
+    // Mixed-case uncompressed NSEC preserves case under UNICAST_CANONICAL (borrowed,
+    // RFC 6840 §5.1) and lowercases under MDNS_FOLDED (owned).
+    let nsec_rr = ans.next().unwrap();
+    let nsec_uni = nsec_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL)
+      .unwrap();
+    assert!(nsec_uni.is_borrowed());
+    let nsec_mdns = nsec_rr
+      .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::MDNS_FOLDED)
+      .unwrap();
+    assert!(nsec_mdns.is_owned());
+    let mut nsec_vec = std::vec::Vec::new();
+    nsec_rr
+      .write_canonical_rdata_vec(CanonicalRdataForm::MDNS_FOLDED, &mut nsec_vec)
+      .unwrap();
+    assert_eq!(nsec_mdns.as_ref(), nsec_vec.as_slice());
+
+    // Malformed IN HTTPS (compressed target) is rejected instead of borrowed.
+    let bad_https_rr = ans.next().unwrap();
+    assert!(matches!(
+      bad_https_rr
+        .canonical_rdata_to_cower::<cower::DefaultPolicy>(CanonicalRdataForm::UNICAST_CANONICAL),
+      Err(ParseError::UnexpectedCompression(_))
+    ));
   }
 }

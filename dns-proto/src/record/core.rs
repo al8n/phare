@@ -12,19 +12,22 @@ use core::{
 };
 
 /// Parses a single `<character-string>` (`len: u8` followed by `len` octets)
-/// from `buf`, returning `(payload, rest)`.
+/// from `buf` starting at logical byte `offset`, returning `(payload, rest)`.
 #[inline]
-pub(crate) fn parse_character_string(buf: &[u8]) -> Result<(&[u8], &[u8]), ParseError> {
+pub(crate) fn parse_character_string(
+  buf: &[u8],
+  offset: usize,
+) -> Result<(&[u8], &[u8]), ParseError> {
   let Some((&len, after_len)) = buf.split_first() else {
     return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-      1, 0, 0,
+      1, offset, 0,
     )));
   };
   let len_usize = usize::from(len);
   let Some((value, rest)) = after_len.split_at_checked(len_usize) else {
     return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
       len_usize,
-      1,
+      offset.saturating_add(1),
       after_len.len(),
     )));
   };
@@ -57,26 +60,31 @@ pub(crate) fn checked_rdata_bounds(
   Ok(rdata_start.saturating_add(rdata_len))
 }
 
-/// Parses a single domain name that must fill `rdata_start..rdata_start+rdata_len`
-/// exactly.
+/// Parses a single domain name starting at `rdata_start + prefix_len` that must
+/// fill the remainder of `rdata_start..rdata_start+rdata_len` exactly.
 #[inline]
 fn parse_exact_name<'a>(
   message: &'a [u8],
   rdata_start: usize,
+  prefix_len: usize,
   rdata_len: usize,
+  min_pointer_target: u16,
 ) -> Result<NameRef<'a>, ParseError> {
-  let _ = checked_rdata_bounds(message, rdata_start, rdata_len)?;
-  let (name, consumed) = NameRef::try_parse(message, rdata_start)?;
-  if consumed > rdata_len {
+  let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
+  let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
+  let name_start = rdata_start.saturating_add(prefix_len);
+  let rem_len = rdata_len.saturating_sub(prefix_len);
+  let (name, consumed) =
+    NameRef::try_parse_with_min_target(rdata_prefix, name_start, min_pointer_target)?;
+  if consumed > rem_len {
     return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-      consumed,
-      rdata_start,
-      rdata_len,
+      consumed, name_start, rem_len,
     )));
   }
-  if consumed < rdata_len {
+  if consumed < rem_len {
     return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-      consumed, rdata_len,
+      prefix_len.saturating_add(consumed),
+      rdata_len,
     )));
   }
   Ok(name)
@@ -176,8 +184,17 @@ impl<'a> Ns<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -202,8 +219,17 @@ impl<'a> Cname<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -228,8 +254,17 @@ impl<'a> Ptr<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -254,8 +289,17 @@ impl<'a> Dname<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -340,8 +384,19 @@ impl<'a> Soa<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     let timers_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
-    let (mname, n1) = NameRef::try_parse(message, rdata_start)?;
+    let rdata_prefix = message.get(..timers_end).unwrap_or(message);
+    let (mname, n1) =
+      NameRef::try_parse_with_min_target(rdata_prefix, rdata_start, min_pointer_target)?;
     if n1 > rdata_len {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         n1,
@@ -351,7 +406,8 @@ impl<'a> Soa<'a> {
     }
     let rname_start = rdata_start.saturating_add(n1);
     let rem_after_n1 = rdata_len.saturating_sub(n1);
-    let (rname, n2) = NameRef::try_parse(message, rname_start)?;
+    let (rname, n2) =
+      NameRef::try_parse_with_min_target(rdata_prefix, rname_start, min_pointer_target)?;
     if n2 > rem_after_n1 {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         n2,
@@ -476,8 +532,9 @@ impl<'a> Hinfo<'a> {
   /// Parses an exact `HINFO` RDATA slice consisting of `CPU` and `OS`
   /// `<character-string>` fields.
   pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
-    let (cpu, rest) = parse_character_string(rdata)?;
-    let (os, trailing) = parse_character_string(rest)?;
+    let (cpu, rest) = parse_character_string(rdata, 0)?;
+    let os_offset = 1usize.saturating_add(cpu.len());
+    let (os, trailing) = parse_character_string(rest, os_offset)?;
     if !trailing.is_empty() {
       return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
         rdata.len().saturating_sub(trailing.len()),
@@ -515,6 +572,15 @@ impl<'a> Mx<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(&[p0, p1]) = rdata.first_chunk::<2>() else {
@@ -524,11 +590,7 @@ impl<'a> Mx<'a> {
         rdata_len,
       )));
     };
-    let exchange = parse_exact_name(
-      message,
-      rdata_start.saturating_add(2),
-      rdata_len.saturating_sub(2),
-    )?;
+    let exchange = parse_exact_name(message, rdata_start, 2, rdata_len, min_pointer_target)?;
     Ok(Self {
       preference: u16::from_be_bytes([p0, p1]),
       exchange,
@@ -565,6 +627,15 @@ impl<'a> Srv<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(&[p0, p1, w0, w1, pt0, pt1]) = rdata.first_chunk::<6>() else {
@@ -574,11 +645,7 @@ impl<'a> Srv<'a> {
         rdata_len,
       )));
     };
-    let target = parse_exact_name(
-      message,
-      rdata_start.saturating_add(6),
-      rdata_len.saturating_sub(6),
-    )?;
+    let target = parse_exact_name(message, rdata_start, 6, rdata_len, min_pointer_target)?;
     Ok(Self {
       priority: u16::from_be_bytes([p0, p1]),
       weight: u16::from_be_bytes([w0, w1]),
@@ -634,8 +701,10 @@ impl<'a> Txt<'a> {
   /// `<character-string>` segments with no truncation.
   pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let mut rest = rdata;
+    let mut offset = 0usize;
     while !rest.is_empty() {
-      let (_, next_rest) = parse_character_string(rest)?;
+      let (seg, next_rest) = parse_character_string(rest, offset)?;
+      offset = offset.saturating_add(1).saturating_add(seg.len());
       rest = next_rest;
     }
     Ok(Self { rdata })
@@ -682,7 +751,7 @@ impl<'a> Iterator for TxtSegments<'a> {
     if self.rest.is_empty() {
       return None;
     }
-    match parse_character_string(self.rest) {
+    match parse_character_string(self.rest, 0) {
       Ok((seg, next_rest)) => {
         self.rest = next_rest;
         Some(seg)

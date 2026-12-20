@@ -2,6 +2,7 @@
 
 use crate::{
   class::{DnsClass, MdnsClass},
+  constants::HEADER_SIZE,
   error::{BufferTooShortDetail, ParseError},
   name::NameRef,
   rtype::ResourceType,
@@ -33,7 +34,26 @@ impl<'a> QuestionRef<'a> {
   /// Parses a single question entry starting at `offset` in `message`,
   /// returning `(QuestionRef, bytes_consumed)`.
   pub fn try_parse(message: &'a [u8], offset: usize) -> Result<(Self, usize), ParseError> {
-    let (qname, name_len) = NameRef::try_parse(message, offset)?;
+    Self::try_parse_with_min_target(message, offset, 0)
+  }
+
+  /// Parses a single question entry inside a full DNS message where compression
+  /// pointers must target offsets at or after [`HEADER_SIZE`].
+  pub(crate) fn try_parse_in_message(
+    message: &'a [u8],
+    offset: usize,
+  ) -> Result<(Self, usize), ParseError> {
+    #[allow(clippy::cast_possible_truncation)]
+    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16)
+  }
+
+  fn try_parse_with_min_target(
+    message: &'a [u8],
+    offset: usize,
+    min_pointer_target: u16,
+  ) -> Result<(Self, usize), ParseError> {
+    let (qname, name_len) =
+      NameRef::try_parse_with_min_target(message, offset, min_pointer_target)?;
     let fixed_start = offset.saturating_add(name_len);
     let tail = message.get(fixed_start..).unwrap_or(&[]);
     let Some(&[t0, t1, c0, c1]) = tail.first_chunk::<4>() else {

@@ -35,7 +35,7 @@ impl fmt::Debug for Caa<'_> {
     f.debug_struct("Caa")
       .field("flags", &self.flags)
       .field("is_critical", &self.is_critical())
-      .field("tag", &self.tag)
+      .field("tag_len", &self.tag.len())
       .field("value_len", &self.value.len())
       .finish()
   }
@@ -99,7 +99,7 @@ impl fmt::Debug for CaaWrite<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("CaaWrite")
       .field("critical", &self.critical)
-      .field("tag", &self.tag)
+      .field("tag_len", &self.tag.len())
       .field("value_len", &self.value.len())
       .finish()
   }
@@ -128,7 +128,7 @@ pub(crate) fn encode_caa_write<const COMP_N: usize>(
     return Err(EncodeError::InvalidCaa(CaaErrorReason::EmptyTag));
   }
   let Ok(tag_len) = u8::try_from(tag_bytes.len()) else {
-    return Err(EncodeError::InvalidCaa(CaaErrorReason::Truncated));
+    return Err(EncodeError::InvalidCaa(CaaErrorReason::TagTooLong));
   };
   if !tag_bytes.iter().all(u8::is_ascii_alphanumeric) {
     return Err(EncodeError::InvalidCaa(CaaErrorReason::InvalidTagByte));
@@ -174,7 +174,17 @@ impl<'a> Naptr<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
+    let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some((&[o0, o1, p0, p1], rest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -183,12 +193,18 @@ impl<'a> Naptr<'a> {
         rdata_len,
       )));
     };
-    let (flags, rest) = parse_character_string(rest)?;
-    let (services, rest) = parse_character_string(rest)?;
-    let (regexp, rest) = parse_character_string(rest)?;
+    let flags_offset = rdata_start.saturating_add(4);
+    let (flags, rest) = parse_character_string(rest, flags_offset)?;
+    let services_offset = flags_offset.saturating_add(1).saturating_add(flags.len());
+    let (services, rest) = parse_character_string(rest, services_offset)?;
+    let regexp_offset = services_offset
+      .saturating_add(1)
+      .saturating_add(services.len());
+    let (regexp, rest) = parse_character_string(rest, regexp_offset)?;
 
     let name_start = rdata_end.saturating_sub(rest.len());
-    let (replacement, name_len) = NameRef::try_parse(message, name_start)?;
+    let (replacement, name_len) =
+      NameRef::try_parse_with_min_target(rdata_prefix, name_start, min_pointer_target)?;
     if name_len > rest.len() {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         name_len,
@@ -493,7 +509,10 @@ mod tests {
     assert!(caa.is_critical());
     assert_eq!(caa.tag(), "issue");
     assert_eq!(caa.value(), b"letsencrypt.org");
-    debug_probe::assert_withholds_all(&caa, &v_c1, &["letsencrypt"]);
+    debug_probe::assert_withholds_all(&caa, &v_c1, &["issue", "letsencrypt"]);
+    let secret_tag = b"\x00\x06SECRET";
+    let secret_caa = Caa::try_parse(secret_tag).unwrap();
+    debug_probe::assert_withholds_all(&secret_caa, secret_tag, &["SECRET"]);
 
     // Reserved flag bits ignored on read.
     let mut with_reserved = v_c1;

@@ -70,8 +70,8 @@ fuzz_target!(|data: &[u8]| {
     let rdata = &data[cursor..r_end];
     cursor = r_end;
     let labels = [label, b"example".as_slice()];
-    let cp = builder.checkpoint();
-    if builder
+    let mut cp = builder.checkpoint();
+    if cp
       .push_record_raw_bytes(
         RecordSection::Answer,
         &labels,
@@ -83,8 +83,9 @@ fuzz_target!(|data: &[u8]| {
       .is_ok()
     {
       if (rdata_len & 1) == 1 && expected_a > 1 {
-        builder.restore(cp);
+        cp.rollback();
       } else {
+        cp.commit();
         expected_a += 1;
       }
     }

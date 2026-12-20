@@ -63,8 +63,8 @@ mod no_panic_internals;
 mod debug_probe;
 
 pub use builder::{
-  BuilderCheckpoint, CompressionMode, CompressionTable, MessageBuilder, RawLabels, RecordSection,
-  WireName,
+  BuilderCheckpoint, BuilderScope, CompressionMode, CompressionTable, MessageBuilder, RawLabels,
+  RecordSection, WireName,
 };
 pub use class::{DnsClass, MdnsClass};
 pub use constants::{

@@ -133,28 +133,37 @@ impl<'a> TypeBitmap<'a> {
   /// 32 bytes of stack and zero heap allocation, returning total bytes written.
   ///
   /// Guarantees strictly ascending window blocks, non-empty blocks, and zero
-  /// trailing zero octets per RFC 4034 §4.1.2.
+  /// trailing zero octets per RFC 4034 §4.1.2. When `out` is too small,
+  /// continues counting the full encoded length so
+  /// [`EncodeError::BufferTooSmall`] reports the exact required capacity in
+  /// one attempt.
   pub fn encode_into(types: &[ResourceType], out: &mut [u8]) -> Result<usize, EncodeError> {
     let mut pos = 0usize;
+    let mut overflow = false;
     encode_type_bitmap(types, |chunk| {
       let Some(end) = pos.checked_add(chunk.len()) else {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          usize::MAX,
-          out.len(),
-        )));
+        overflow = true;
+        pos = usize::MAX;
+        return Ok(());
       };
-      let Some(dst) = out.get_mut(pos..end) else {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          end,
-          out.len(),
-        )));
-      };
-      if dst.len() == chunk.len() {
-        dst.copy_from_slice(chunk);
+      if !overflow {
+        if let Some(dst) = out.get_mut(pos..end) {
+          if dst.len() == chunk.len() {
+            dst.copy_from_slice(chunk);
+          }
+        } else {
+          overflow = true;
+        }
       }
       pos = end;
       Ok(())
     })?;
+    if overflow {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        pos,
+        out.len(),
+      )));
+    }
     Ok(pos)
   }
 }
@@ -309,8 +318,19 @@ impl<'a> Nsec<'a> {
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+    min_pointer_target: u16,
+  ) -> Result<Self, ParseError> {
     let bm_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
-    let (next_domain, name_len) = NameRef::try_parse(message, rdata_start)?;
+    let rdata_prefix = message.get(..bm_end).unwrap_or(message);
+    let (next_domain, name_len) =
+      NameRef::try_parse_with_min_target(rdata_prefix, rdata_start, min_pointer_target)?;
     if name_len > rdata_len {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         name_len,
@@ -344,7 +364,7 @@ impl<'a> Nsec<'a> {
 mod tests {
   use super::{TypeBitmap, encode_type_bitmap};
   use crate::{
-    error::{EncodeError, ParseError, TypeBitmapErrorReason},
+    error::{BufferTooSmallDetail, EncodeError, ParseError, TypeBitmapErrorReason},
     rtype::ResourceType,
   };
 
@@ -531,12 +551,15 @@ mod tests {
     let n = TypeBitmap::encode_into(&types, &mut out).unwrap();
     assert_eq!(&out[..n], &expected);
 
-    // Too-small output buffer returns BufferTooSmall cleanly.
+    // Too-small output buffer reports the exact required total length in one attempt.
     let mut tiny = [0u8; 10];
-    assert!(matches!(
+    assert_eq!(
       TypeBitmap::encode_into(&types, &mut tiny),
-      Err(EncodeError::BufferTooSmall(_))
-    ));
+      Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        expected.len(),
+        tiny.len()
+      )))
+    );
 
     // Standalone Nsec::try_parse on detached uncompressed RDATA + out-of-bounds check.
     let mut nsec_wire = [0u8; 12 + 37];
