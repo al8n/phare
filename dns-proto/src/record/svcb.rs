@@ -861,8 +861,8 @@ const fn is_rfc6570_unicode_literal(ch: char) -> bool {
 fn validate_uri_template_expr(expr: &[u8]) -> Option<(Option<u8>, bool, bool)> {
   let (&first, after_first) = expr.split_first()?;
   let (op, varlist) = match first {
-    b'+' | b'.' | b'/' | b';' | b'?' | b'&' => (Some(first), after_first),
-    b'#' | b'=' | b',' | b'!' | b'@' | b'|' => return None,
+    b'+' | b'#' | b'.' | b'/' | b';' | b'?' | b'&' => (Some(first), after_first),
+    b'=' | b',' | b'!' | b'@' | b'|' => return None,
     _ => (None, expr),
   };
   if varlist.is_empty() {
@@ -1712,6 +1712,7 @@ mod tests {
       "/dns-query{?dns:4}{&dns}",
       "/dns%20query{?dns*}",
       "/q%5B1%5D{?dns}",
+      "/dns-query{?dns}{#unused}",
     ] {
       let n = encode_https_rdata(
         SvcbWrite::new(1, ".".into(), &[SvcParamWrite::DohPath(good)]),
@@ -1740,6 +1741,7 @@ mod tests {
       "dns-query{?dns}",
       "/dns-query#frag{?dns}",
       "/dns-query{#dns}",
+      "/dns-query{?dns}{#dns}",
       "/dns-query%ZZ{?dns}",
       "/dns-query{?dns:0}",
       "/dns-query{?dns,}",
