@@ -21,7 +21,7 @@ use crate::{
     RdlengthOverrunDetail, TrailingRdataDetail,
   },
   name::{NameCase, NameRef},
-  rtype::{CompressionProfile, RdataCompression, ResourceType},
+  rtype::{CompressionProfile, LeadNamesLayout, RdataCompression, ResourceType},
 };
 use ::core::{
   fmt,
@@ -370,85 +370,149 @@ impl<'a> RecordRef<'a> {
         let _ = Hinfo::try_parse(raw)?;
         sink.write_slice(raw)
       }
-      _ => match self.rtype.rdata_compression(form.profile()) {
-        RdataCompression::Opaque => {
-          self.validate_known_opaque_rdata()?;
-          sink.write_slice(raw)
-        }
-        RdataCompression::LeadNames(layout) => {
-          let rdata_start = usize::from(self.rdata_start);
-          let rdlen = usize::from(self.rdlength);
-          let rdata_end = rdata_start.saturating_add(rdlen);
-          let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
-          let lead = layout.lead();
-          if lead > rdlen {
-            return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-              BufferTooShortDetail::new(lead, rdata_start, rdlen),
-            )));
-          }
-          let mut cursor = rdata_start.saturating_add(lead);
-          sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
+      _ => {
+        let layout = Self::known_canonical_layout(self.rtype);
+        let allow_compression = !matches!(
+          self.rtype.rdata_compression(form.profile()),
+          RdataCompression::Opaque
+        );
+        let name_case = self.canonical_name_case(form, allow_compression);
+        match layout {
+          RdataCompression::Opaque => sink.write_slice(raw),
+          RdataCompression::LeadNames(lead_layout) => {
+            let rdata_start = usize::from(self.rdata_start);
+            let rdlen = usize::from(self.rdlength);
+            let rdata_end = rdata_start.saturating_add(rdlen);
+            let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
+            let lead = lead_layout.lead();
+            if lead > rdlen {
+              return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
+                BufferTooShortDetail::new(lead, rdata_start, rdlen),
+              )));
+            }
+            let mut cursor = rdata_start.saturating_add(lead);
+            sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
 
-          let mut name_buf = [0u8; MAX_NAME_BYTES];
-          let min_ptr = self.name.min_pointer_target();
-          for _ in 0..layout.names() {
-            let (name, consumed) =
-              NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?;
+            let mut name_buf = [0u8; MAX_NAME_BYTES];
+            let min_ptr = self.name.min_pointer_target();
+            for _ in 0..lead_layout.names() {
+              let (name, consumed) = if allow_compression {
+                NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?
+              } else {
+                NameRef::try_parse_uncompressed(rdata_prefix, cursor)?
+              };
+              let next_cursor = cursor.saturating_add(consumed);
+              if next_cursor > rdata_end {
+                return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
+                  BufferTooShortDetail::new(consumed, cursor, rdata_end.saturating_sub(cursor)),
+                )));
+              }
+              if !allow_compression && name_case == NameCase::Preserve {
+                sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))?;
+              } else {
+                let expanded_len = name.write_wire_into(&mut name_buf, name_case)?;
+                sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))?;
+              }
+              cursor = next_cursor;
+            }
+
+            let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+            self.validate_lead_names_tail(rdata_start, rdlen, cursor, rem)?;
+            sink.write_slice(rem)
+          }
+          RdataCompression::Naptr => {
+            let rdata_start = usize::from(self.rdata_start);
+            let rdlen = usize::from(self.rdlength);
+            let rdata_end = rdata_start.saturating_add(rdlen);
+            let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
+            if rdlen < 4 {
+              return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
+                BufferTooShortDetail::new(4, rdata_start, rdlen),
+              )));
+            }
+            let mut cursor = rdata_start.saturating_add(4);
+            sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
+
+            // Three `<character-string>` fields: flags, services, regexp.
+            for _ in 0..3 {
+              let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
+              let (val, _) = self::core::parse_character_string(rem, cursor)?;
+              let step = 1usize.saturating_add(val.len());
+              let next_cursor = cursor.saturating_add(step);
+              sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))?;
+              cursor = next_cursor;
+            }
+
+            let min_ptr = self.name.min_pointer_target();
+            let (replacement, consumed) = if allow_compression {
+              NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?
+            } else {
+              NameRef::try_parse_uncompressed(rdata_prefix, cursor)?
+            };
             let next_cursor = cursor.saturating_add(consumed);
             if next_cursor > rdata_end {
               return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
                 BufferTooShortDetail::new(consumed, cursor, rdata_end.saturating_sub(cursor)),
               )));
             }
-            let expanded_len = name.write_wire_into(&mut name_buf, form.case())?;
-            sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))?;
-            cursor = next_cursor;
+            if next_cursor < rdata_end {
+              return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
+                TrailingRdataDetail::new(next_cursor.saturating_sub(rdata_start), rdlen),
+              )));
+            }
+            if !allow_compression && name_case == NameCase::Preserve {
+              sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))
+            } else {
+              let mut name_buf = [0u8; MAX_NAME_BYTES];
+              let expanded_len = replacement.write_wire_into(&mut name_buf, name_case)?;
+              sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))
+            }
           }
-
-          let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-          self.validate_lead_names_tail(rdata_start, rdlen, cursor, rem)?;
-          sink.write_slice(rem)
         }
-        RdataCompression::Naptr => {
-          let rdata_start = usize::from(self.rdata_start);
-          let rdlen = usize::from(self.rdlength);
-          let rdata_end = rdata_start.saturating_add(rdlen);
-          let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
-          if rdlen < 4 {
-            return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-              BufferTooShortDetail::new(4, rdata_start, rdlen),
-            )));
-          }
-          let mut cursor = rdata_start.saturating_add(4);
-          sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
+      }
+    }
+  }
 
-          // Three `<character-string>` fields: flags, services, regexp.
-          for _ in 0..3 {
-            let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-            let (val, _) = self::core::parse_character_string(rem, cursor)?;
-            let step = 1usize.saturating_add(val.len());
-            let next_cursor = cursor.saturating_add(step);
-            sink.write_slice(self.message.get(cursor..next_cursor).unwrap_or(&[]))?;
-            cursor = next_cursor;
-          }
+  /// Returns the known embedded-name layout for canonical validation and case
+  /// normalization, independent of whether the active profile allows pointers.
+  #[inline]
+  const fn known_canonical_layout(rtype: ResourceType) -> RdataCompression {
+    match rtype {
+      ResourceType::Rrsig => RdataCompression::LeadNames(LeadNamesLayout::new(18, 1)),
+      _ => match rtype.rdata_compression(CompressionProfile::UnicastReceive) {
+        RdataCompression::Opaque => rtype.rdata_compression(CompressionProfile::Mdns),
+        known => known,
+      },
+    }
+  }
 
-          let min_ptr = self.name.min_pointer_target();
-          let (replacement, consumed) =
-            NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?;
-          let next_cursor = cursor.saturating_add(consumed);
-          if next_cursor > rdata_end {
-            return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
-              BufferTooShortDetail::new(consumed, cursor, rdata_end.saturating_sub(cursor)),
-            )));
+  /// Selects embedded-name case conversion for `self.rtype` under `form`.
+  ///
+  /// Separates canonical case folding (RFC 4034 §6.2 as updated by RFC 6840
+  /// §5.1, where `DNAME`, `KX`, and `RRSIG` are lowercased while `NSEC`
+  /// preserves case) from wire compression eligibility.
+  #[inline]
+  const fn canonical_name_case(
+    &self,
+    form: CanonicalRdataForm,
+    allow_compression: bool,
+  ) -> NameCase {
+    match form.case() {
+      NameCase::Preserve => NameCase::Preserve,
+      NameCase::Lowercase => match form.profile() {
+        CompressionProfile::Mdns => {
+          if allow_compression {
+            NameCase::Lowercase
+          } else {
+            NameCase::Preserve
           }
-          if next_cursor < rdata_end {
-            return Err(CanonicalRdataError::Parse(ParseError::TrailingRdata(
-              TrailingRdataDetail::new(next_cursor.saturating_sub(rdata_start), rdlen),
-            )));
+        }
+        CompressionProfile::UnicastEmit | CompressionProfile::UnicastReceive => {
+          if matches!(self.rtype, ResourceType::Nsec) {
+            NameCase::Preserve
+          } else {
+            NameCase::Lowercase
           }
-          let mut name_buf = [0u8; MAX_NAME_BYTES];
-          let expanded_len = replacement.write_wire_into(&mut name_buf, form.case())?;
-          sink.write_slice(name_buf.get(..expanded_len).unwrap_or(&[]))
         }
       },
     }
@@ -481,8 +545,8 @@ impl<'a> RecordRef<'a> {
           )));
         }
       }
-      // SIG (signature tail) and NXT (legacy bitmap tail) carry variable trailing fields.
-      ResourceType::Sig | ResourceType::Nxt => {}
+      // SIG/RRSIG (signature tail) and NXT (legacy bitmap tail) carry variable trailing fields.
+      ResourceType::Sig | ResourceType::Rrsig | ResourceType::Nxt => {}
       // All other recognized LeadNames layouts end immediately after their names.
       _ if !rem.is_empty() => {
         return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
@@ -493,84 +557,6 @@ impl<'a> RecordRef<'a> {
       _ => {}
     }
     Ok(())
-  }
-
-  /// Validates known name-bearing types whose embedded names are
-  /// non-compressible under the active [`CompressionProfile`]
-  /// (`RdataCompression::Opaque`), rejecting packet-relative pointers, trailing
-  /// bytes, or malformed bitmaps while leaving unknown/private types strictly
-  /// verbatim.
-  fn validate_known_opaque_rdata(&self) -> Result<(), ParseError> {
-    let layout = match self
-      .rtype
-      .rdata_compression(CompressionProfile::UnicastReceive)
-    {
-      RdataCompression::Opaque => self.rtype.rdata_compression(CompressionProfile::Mdns),
-      known => known,
-    };
-    let rdata_start = usize::from(self.rdata_start);
-    let rdlen = usize::from(self.rdlength);
-    let rdata_end = rdata_start.saturating_add(rdlen);
-    let rdata_prefix = self.message.get(..rdata_end).unwrap_or(self.message);
-    match layout {
-      RdataCompression::Opaque => Ok(()),
-      RdataCompression::LeadNames(lead_layout) => {
-        let lead = lead_layout.lead();
-        if lead > rdlen {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            lead,
-            rdata_start,
-            rdlen,
-          )));
-        }
-        let mut cursor = rdata_start.saturating_add(lead);
-        for _ in 0..lead_layout.names() {
-          let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, cursor)?;
-          let next_cursor = cursor.saturating_add(consumed);
-          if next_cursor > rdata_end {
-            return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-              consumed,
-              cursor,
-              rdata_end.saturating_sub(cursor),
-            )));
-          }
-          cursor = next_cursor;
-        }
-        let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-        self.validate_lead_names_tail(rdata_start, rdlen, cursor, rem)
-      }
-      RdataCompression::Naptr => {
-        if rdlen < 4 {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            4,
-            rdata_start,
-            rdlen,
-          )));
-        }
-        let mut cursor = rdata_start.saturating_add(4);
-        for _ in 0..3 {
-          let rem = self.message.get(cursor..rdata_end).unwrap_or(&[]);
-          let (val, _) = self::core::parse_character_string(rem, cursor)?;
-          cursor = cursor.saturating_add(1).saturating_add(val.len());
-        }
-        let (_, consumed) = NameRef::try_parse_uncompressed(rdata_prefix, cursor)?;
-        let next_cursor = cursor.saturating_add(consumed);
-        if next_cursor > rdata_end {
-          return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-            consumed,
-            cursor,
-            rdata_end.saturating_sub(cursor),
-          )));
-        }
-        if next_cursor < rdata_end {
-          return Err(ParseError::TrailingRdata(TrailingRdataDetail::new(
-            next_cursor.saturating_sub(rdata_start),
-            rdlen,
-          )));
-        }
-        Ok(())
-      }
-    }
   }
 }
 
@@ -1582,7 +1568,7 @@ mod tests {
         .unwrap(),
       valid_dname.len()
     );
-    assert_eq!(&out[..valid_dname.len()], valid_dname);
+    assert_eq!(&out[..valid_dname.len()], b"\x03foo\x00");
     assert_eq!(
       valid_nsec_rr
         .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
@@ -1590,6 +1576,13 @@ mod tests {
       valid_nsec.len()
     );
     assert_eq!(&out[..valid_nsec.len()], valid_nsec);
+    assert_eq!(
+      valid_nsec_rr
+        .write_canonical_rdata_into(CanonicalRdataForm::MDNS_FOLDED, &mut out)
+        .unwrap(),
+      valid_nsec.len()
+    );
+    assert_eq!(&out[..valid_nsec.len()], b"\x03bar\x00\x00\x01\x40");
     assert!(matches!(
       mx_rr.rdata_view(),
       Err(ParseError::TrailingRdata(d)) if d.expected() == 3 && d.actual() == 4
@@ -1779,5 +1772,109 @@ mod tests {
       .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
       .unwrap();
     assert_eq!(&out[..n], b"\x01a\x00");
+  }
+
+  #[test]
+  fn unicast_canonical_lowercases_dname_kx_rrsig_and_preserves_nsec_case() {
+    let mut msg = [0u8; 256];
+    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(7)).unwrap();
+    b.push_question("target.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    // Mixed-case DNAME.
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "d.example.",
+      ResourceType::Dname,
+      DnsClass::In.to_u16(),
+      60,
+      b"\x01A\x00",
+    )
+    .unwrap();
+    // Mixed-case KX (pref 0x000A + KX1.).
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "k.example.",
+      ResourceType::Kx,
+      DnsClass::In.to_u16(),
+      60,
+      b"\x00\x0A\x03KX1\x00",
+    )
+    .unwrap();
+    // Compressed KX must still be rejected under UNICAST_CANONICAL.
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "kb.example.",
+      ResourceType::Kx,
+      DnsClass::In.to_u16(),
+      60,
+      &[0x00, 0x0A, 0xC0, 0x0C],
+    )
+    .unwrap();
+    // Mixed-case RRSIG (18B fixed + EXAMPLE. + 2B sig tail).
+    let mut rrsig_raw = [0u8; 29];
+    rrsig_raw[0] = 0x00;
+    rrsig_raw[1] = 0x01;
+    rrsig_raw[18..27].copy_from_slice(b"\x07EXAMPLE\x00");
+    rrsig_raw[27..29].copy_from_slice(&[0xDE, 0xAD]);
+    b.push_record_raw_bytes(
+      RecordSection::Answer,
+      "s.example.",
+      ResourceType::Rrsig,
+      DnsClass::In.to_u16(),
+      60,
+      &rrsig_raw,
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&msg[..n]).unwrap();
+    let mut ans = view.answers();
+    let dname_rr = ans.next().unwrap();
+    let kx_rr = ans.next().unwrap();
+    let kx_bad_rr = ans.next().unwrap();
+    let rrsig_rr = ans.next().unwrap();
+
+    let mut out = [0u8; 64];
+    let dn = dname_rr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..dn], b"\x01a\x00");
+
+    let kn = kx_rr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..kn], b"\x00\x0A\x03kx1\x00");
+
+    assert!(matches!(
+      kx_bad_rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(
+        ParseError::UnexpectedCompression(_)
+      ))
+    ));
+
+    let mut expected_rrsig = rrsig_raw;
+    expected_rrsig[18..27].copy_from_slice(b"\x07example\x00");
+    let sn = rrsig_rr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..sn], &expected_rrsig);
+
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    {
+      let mut v = std::vec::Vec::new();
+      dname_rr
+        .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut v)
+        .unwrap();
+      assert_eq!(v.as_slice(), b"\x01a\x00");
+      v.clear();
+      kx_rr
+        .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut v)
+        .unwrap();
+      assert_eq!(v.as_slice(), b"\x00\x0A\x03kx1\x00");
+      v.clear();
+      rrsig_rr
+        .write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut v)
+        .unwrap();
+      assert_eq!(v.as_slice(), &expected_rrsig);
+    }
   }
 }
