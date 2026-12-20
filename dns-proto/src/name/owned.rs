@@ -166,6 +166,31 @@ impl Name {
       .is_immediate_parent_of(&child.as_name_ref())
       .unwrap_or(false)
   }
+
+  cfg_cower_heap! {
+    /// Formats this owned domain name in canonical RFC 1035 §5.1 presentation
+    /// form into a [`cower::Cow<'_, str, P>`](cower::Cow).
+    ///
+    /// Borrows `"."` directly with zero allocation for the root domain name;
+    /// otherwise formats directly into `P`'s owned string storage via
+    /// [`fmt::Write`].
+    pub fn try_presentation_to_cower<P>(&self) -> Result<cower::Cow<'_, str, P>, fmt::Error>
+    where
+      P: ?Sized,
+      str: cower::ToOwned<P>,
+      <str as cower::ToOwned<P>>::Owned: Default + fmt::Write,
+    {
+      if self.is_root() {
+        return Ok(cower::Cow::borrowed("."));
+      }
+      let mut owned = <str as cower::ToOwned<P>>::Owned::default();
+      match self.as_name_ref().write_presentation(&mut owned) {
+        Ok(()) => Ok(cower::Cow::owned(owned)),
+        Err(crate::name::PresentationError::Fmt(err)) => Err(err),
+        Err(crate::name::PresentationError::Parse(_)) => Err(fmt::Error),
+      }
+    }
+  }
 }
 
 impl Default for Name {
@@ -355,5 +380,23 @@ mod tests {
   fn debug_withholds_owned_name_bytes() {
     let n = Name::parse("secret-host.internal.example.").unwrap();
     debug_probe::assert_withholds_all(&n, n.as_wire(), &["secret-host", "internal", "example"]);
+  }
+
+  #[cfg(feature = "cower")]
+  #[test]
+  fn cower_owned_name_try_presentation() {
+    let root = Name::root();
+    let root_cow = root
+      .try_presentation_to_cower::<cower::DefaultPolicy>()
+      .unwrap();
+    assert!(root_cow.is_borrowed());
+    assert_eq!(root_cow.as_ref(), ".");
+
+    let ex = Name::parse("Example.COM.").unwrap();
+    let ex_cow = ex
+      .try_presentation_to_cower::<cower::DefaultPolicy>()
+      .unwrap();
+    assert!(ex_cow.is_owned());
+    assert_eq!(ex_cow.as_ref(), "Example.COM.");
   }
 }

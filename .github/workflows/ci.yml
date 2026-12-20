@@ -69,6 +69,11 @@ jobs:
       - run: cargo clippy -p dns-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p dns-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p dns-proto -- -D warnings
+      - run: cargo clippy -p dns-proto --no-default-features --features cower -- -D warnings
+      - run: cargo clippy -p dns-proto --no-default-features --features cower,alloc -- -D warnings
+      - run: cargo clippy -p dns-proto --no-default-features --features cower,no-atomic -- -D warnings
+      - run: cargo clippy -p dns-proto --features cower -- -D warnings
+      - run: cargo clippy -p perf --benches -- -D warnings
 
   doc:
     runs-on: ubuntu-latest
@@ -141,9 +146,16 @@ jobs:
       - run: cargo check -p dns-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p dns-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p dns-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p dns-proto --no-default-features --features cower --target thumbv6m-none-eabi
+      - run: cargo check -p dns-proto --no-default-features --features cower --target thumbv7em-none-eabihf
+      - run: cargo check -p dns-proto --no-default-features --features cower --target wasm32-unknown-unknown
+      - run: cargo check -p dns-proto --no-default-features --features cower,alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p dns-proto --no-default-features --features cower,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p dns-proto --no-default-features --features cower,no-atomic --target thumbv6m-none-eabi
       - run: cargo test -p dns-proto --no-default-features
       - run: cargo test -p dns-proto --no-default-features --features alloc
       - run: cargo test -p dns-proto --no-default-features --features no-atomic
+      - run: cargo test -p dns-proto --no-default-features --features cower
 
   miri:
     strategy:
@@ -184,6 +196,10 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p dns-proto --release --features test-no-panic --test no_panic
+      - name: no-panic link-time verification — dns-proto (cower, release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p dns-proto --release --features test-no-panic,cower --test no_panic_cower
       - name: no-panic lie-check — dns-proto link proof must not be vacuous (MUST FAIL)
         run: |
           lie_check() {

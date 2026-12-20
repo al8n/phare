@@ -610,6 +610,27 @@ impl<'a, const COMP_N: usize> BuilderCheckpoint<'_, 'a, COMP_N> {
       .push_record_raw(section, name, rtype, raw_rclass, ttl, rdata)
   }
 
+  /// Appends a streaming `TXT` resource record with a raw 16-bit `CLASS`.
+  #[inline]
+  pub fn push_txt_record_raw<N, I, S>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    raw_rclass: u16,
+    ttl: u32,
+    segments: I,
+    normalise_empty: bool,
+  ) -> Result<(), EncodeError>
+  where
+    N: WireName + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+  {
+    self
+      .builder
+      .push_txt_record_raw(section, name, raw_rclass, ttl, segments, normalise_empty)
+  }
+
   /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section.
   #[inline]
   pub fn push_opt_additional(&mut self, opt: &OptWrite<'_>) -> Result<(), EncodeError> {
@@ -778,6 +799,27 @@ impl<'a, const COMP_N: usize> BuilderScope<'_, 'a, COMP_N> {
     self
       .builder
       .push_record_raw(section, name, rtype, raw_rclass, ttl, rdata)
+  }
+
+  /// Appends a streaming `TXT` resource record with a raw 16-bit `CLASS`.
+  #[inline]
+  pub fn push_txt_record_raw<N, I, S>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    raw_rclass: u16,
+    ttl: u32,
+    segments: I,
+    normalise_empty: bool,
+  ) -> Result<(), EncodeError>
+  where
+    N: WireName + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+  {
+    self
+      .builder
+      .push_txt_record_raw(section, name, raw_rclass, ttl, segments, normalise_empty)
   }
 
   /// Appends the single EDNS0 `OPT` pseudo-RR to the Additional section.
@@ -1024,7 +1066,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   where
     F: FnOnce(&mut BuilderScope<'_, 'a, COMP_N>) -> Result<T, E>,
   {
-    let guard = self.checkpoint();
+    let mut guard = self.checkpoint();
     let res = {
       let mut scope = BuilderScope {
         builder: &mut *guard.builder,
@@ -1032,7 +1074,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       f(&mut scope)
     };
     if res.is_ok() {
-      guard.commit();
+      guard.committed = true;
     }
     res
   }
@@ -1069,13 +1111,26 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     qtype: ResourceType,
     raw_qclass: u16,
   ) -> Result<(), EncodeError> {
-    self.advance_section(Section::Question)?;
+    self.check_section(Section::Question)?;
     let _ = self
       .counts
       .question
       .checked_add(1)
       .ok_or(EncodeError::SectionCountOverflow(Section::Question))?;
-    self.write_name(name, true)?;
+    // Collect user-supplied WireName labels before mutating any builder state so an
+    // unwinding WireName implementation leaves the builder untouched.
+    {
+      let mut scratch = [0u8; MAX_NAME_BYTES];
+      let mut labels: [&[u8]; MAX_LABELS] = [&[]; MAX_LABELS];
+      let nlabels = name.collect_labels(&mut scratch, &mut labels)?;
+      let Some(active_labels) = labels.get(..nlabels) else {
+        return Err(EncodeError::InvalidName(NameError::NameTooLong(
+          NameTooLongDetail::new(MAX_NAME_BYTES.saturating_add(1)),
+        )));
+      };
+      self.advance_section(Section::Question)?;
+      self.write_collected_labels(active_labels, true)?;
+    }
     let [t0, t1] = qtype.to_u16().to_be_bytes();
     let [c0, c1] = raw_qclass.to_be_bytes();
     self.write_slice(&[t0, t1, c0, c1])?;
@@ -1129,7 +1184,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   ) -> Result<(), EncodeError> {
     let rtype = ResourceType::from_u16(rtype.to_u16());
     let target_section = section.as_section();
-    self.advance_section(target_section)?;
+    self.check_section(target_section)?;
     if self.tsig.is_present() {
       return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
     }
@@ -1144,11 +1199,11 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     if rdata.requires_in_class() && MdnsClass::from_raw(raw_rclass).class() != DnsClass::In {
       return Err(EncodeError::InvalidRdata(rtype));
     }
-    if rtype == ResourceType::Tsig {
+    let next_tsig = if rtype == ResourceType::Tsig {
       if section != RecordSection::Additional || raw_rclass != DnsClass::Any.to_u16() || ttl != 0 {
         return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
       }
-      self.tsig = match rdata {
+      Some(match rdata {
         RdataWrite::Tsig(t) => TsigState::Present {
           error_code: t.error_code(),
           other_data_nonempty: t.has_other_data(),
@@ -1162,13 +1217,118 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
           }
         }
         _ => return Err(EncodeError::InvalidRdata(ResourceType::Tsig)),
+      })
+    } else {
+      None
+    };
+    // Collect user-supplied WireName labels before mutating any builder state so an
+    // unwinding WireName implementation leaves the builder untouched.
+    {
+      let mut scratch = [0u8; MAX_NAME_BYTES];
+      let mut labels: [&[u8]; MAX_LABELS] = [&[]; MAX_LABELS];
+      let nlabels = name.collect_labels(&mut scratch, &mut labels)?;
+      let Some(active_labels) = labels.get(..nlabels) else {
+        return Err(EncodeError::InvalidName(NameError::NameTooLong(
+          NameTooLongDetail::new(MAX_NAME_BYTES.saturating_add(1)),
+        )));
       };
+      self.advance_section(target_section)?;
+      if let Some(t) = next_tsig {
+        self.tsig = t;
+      }
+      self.write_collected_labels(active_labels, true)?;
     }
-    self.write_name(name, true)?;
     self.write_rr_fixed_header(rtype, raw_rclass, ttl, 0)?;
     let rdlen_offset = self.cursor.saturating_sub(2);
     let rdata_start = self.cursor;
     encode_rdata_write(self, rtype, rdata)?;
+    let rdata_len = self.cursor.saturating_sub(rdata_start);
+    let Ok(rdlen) = u16::try_from(rdata_len) else {
+      return Err(EncodeError::RdataTooLong(rdata_len));
+    };
+    self.patch_u16(rdlen_offset, rdlen)?;
+    self.increment_section_count(target_section)?;
+    Ok(())
+  }
+
+  /// Appends a `TXT` resource record with a raw 16-bit `CLASS`, streaming
+  /// character-string segments directly from `segments` into the output buffer
+  /// with zero heap allocation and no fixed stack segment-count cap.
+  ///
+  /// Validates every segment length against the 255-octet DNS character-string
+  /// limit (RFC 1035 §3.3), enforces DNS section order and `u16` `RDLENGTH`
+  /// bounds, and rolls back the builder state atomically on error or unwind.
+  ///
+  /// When `segments` yields zero items and `normalise_empty` is `true`, emits
+  /// a single empty character-string (`[0x00]`, RFC 1035 §3.3.14 / RFC 6763
+  /// §6.1); when `normalise_empty` is `false`, emits zero-byte `TXT` `RDATA`.
+  #[inline]
+  pub fn push_txt_record_raw<N, I, S>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    raw_rclass: u16,
+    ttl: u32,
+    segments: I,
+    normalise_empty: bool,
+  ) -> Result<(), EncodeError>
+  where
+    N: WireName + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+  {
+    let mut guard = self.checkpoint();
+    let res = guard.builder.push_txt_record_raw_inner(
+      section,
+      name,
+      raw_rclass,
+      ttl,
+      segments,
+      normalise_empty,
+    );
+    if res.is_ok() {
+      guard.committed = true;
+    }
+    res
+  }
+
+  #[inline]
+  fn push_txt_record_raw_inner<N, I, S>(
+    &mut self,
+    section: RecordSection,
+    name: &N,
+    raw_rclass: u16,
+    ttl: u32,
+    segments: I,
+    normalise_empty: bool,
+  ) -> Result<(), EncodeError>
+  where
+    N: WireName + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+  {
+    let target_section = section.as_section();
+    self.advance_section(target_section)?;
+    if self.tsig.is_present() {
+      return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+    }
+    self.write_name(name, true)?;
+    self.write_rr_fixed_header(ResourceType::Txt, raw_rclass, ttl, 0)?;
+    let rdlen_offset = self.cursor.saturating_sub(2);
+    let rdata_start = self.cursor;
+    let mut saw_any = false;
+    for seg in segments {
+      saw_any = true;
+      let bytes = seg.as_ref();
+      let Ok(len) = u8::try_from(bytes.len()) else {
+        return Err(EncodeError::InvalidTxtSegmentLen(bytes.len()));
+      };
+      self.write_u8(len)?;
+      self.write_slice(bytes)?;
+    }
+    if !saw_any && normalise_empty {
+      self.write_u8(0)?;
+    }
     let rdata_len = self.cursor.saturating_sub(rdata_start);
     let Ok(rdlen) = u16::try_from(rdata_len) else {
       return Err(EncodeError::RdataTooLong(rdata_len));
@@ -1270,7 +1430,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     }
     let rtype = ResourceType::from_u16(rtype.to_u16());
     let target_section = section.as_section();
-    self.advance_section(target_section)?;
+    self.check_section(target_section)?;
     if self.tsig.is_present() {
       return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
     }
@@ -1281,28 +1441,47 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       if self.has_opt {
         return Err(EncodeError::DuplicateOpt);
       }
-      // Validate root owner name before emitting.
+      // Validate root owner name before mutating any builder state.
       let mut scratch = [0u8; MAX_NAME_BYTES];
       let mut labels: [&[u8]; MAX_LABELS] = [&[]; MAX_LABELS];
       if name.collect_labels(&mut scratch, &mut labels)? != 0 {
         return Err(EncodeError::InvalidRdata(ResourceType::Opt));
       }
+      self.advance_section(target_section)?;
       self.has_opt = true;
       self.write_u8(0)?;
     } else {
-      if rtype == ResourceType::Tsig {
+      let next_tsig = if rtype == ResourceType::Tsig {
         if section != RecordSection::Additional || raw_rclass != DnsClass::Any.to_u16() || ttl != 0
         {
           return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
         }
         let parsed = Tsig::try_parse(rdata, 0, rdata.len())
           .map_err(|_| EncodeError::InvalidRdata(ResourceType::Tsig))?;
-        self.tsig = TsigState::Present {
+        Some(TsigState::Present {
           error_code: parsed.error().to_u16(),
           other_data_nonempty: !parsed.other_data().is_empty(),
+        })
+      } else {
+        None
+      };
+      // Collect user-supplied WireName labels before mutating any builder state so an
+      // unwinding WireName implementation leaves the builder untouched.
+      {
+        let mut scratch = [0u8; MAX_NAME_BYTES];
+        let mut labels: [&[u8]; MAX_LABELS] = [&[]; MAX_LABELS];
+        let nlabels = name.collect_labels(&mut scratch, &mut labels)?;
+        let Some(active_labels) = labels.get(..nlabels) else {
+          return Err(EncodeError::InvalidName(NameError::NameTooLong(
+            NameTooLongDetail::new(MAX_NAME_BYTES.saturating_add(1)),
+          )));
         };
+        self.advance_section(target_section)?;
+        if let Some(t) = next_tsig {
+          self.tsig = t;
+        }
+        self.write_collected_labels(active_labels, true)?;
       }
-      self.write_name(name, true)?;
     }
     #[allow(clippy::cast_possible_truncation)]
     let rdlen = rdata.len() as u16;
@@ -1345,15 +1524,22 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     Ok(self.cursor)
   }
 
-  /// Advances the active section monotonic state machine.
+  /// Validates monotonic DNS section ordering without mutating state.
   #[inline]
-  pub(crate) fn advance_section(&mut self, target: Section) -> Result<(), EncodeError> {
+  fn check_section(&self, target: Section) -> Result<(), EncodeError> {
     if target < self.section {
       return Err(EncodeError::SectionOrder(SectionOrderDetail::new(
         self.section,
         target,
       )));
     }
+    Ok(())
+  }
+
+  /// Advances the active section monotonic state machine.
+  #[inline]
+  pub(crate) fn advance_section(&mut self, target: Section) -> Result<(), EncodeError> {
+    self.check_section(target)?;
     self.section = target;
     Ok(())
   }
@@ -1428,6 +1614,15 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
         NameTooLongDetail::new(MAX_NAME_BYTES.saturating_add(1)),
       )));
     };
+    self.write_collected_labels(active_labels, allow_compress)
+  }
+
+  fn write_collected_labels(
+    &mut self,
+    active_labels: &[&[u8]],
+    allow_compress: bool,
+  ) -> Result<(), EncodeError> {
+    let nlabels = active_labels.len();
     if active_labels.is_empty() {
       return self.write_u8(0);
     }
@@ -1760,6 +1955,307 @@ mod tests {
 
     // MAX_MESSAGE_BYTES limit check.
     let _ = MAX_MESSAGE_BYTES;
+  }
+
+  #[test]
+  fn push_txt_record_raw_streaming_and_atomic_rollback() {
+    use crate::record::{Rdata, Txt};
+
+    let mut out = [0u8; 256];
+    let mut b =
+      MessageBuilder::<16>::try_new(&mut out, Header::response_for(&Header::query(0x4242)))
+        .unwrap();
+
+    // 1. Empty iterator with normalise_empty = true emits a single [0x00] character-string.
+    let flush_in = DnsClass::In.with_mdns_bit(true);
+    b.push_txt_record_raw(
+      RecordSection::Answer,
+      "svc._http._tcp.local.",
+      flush_in,
+      120,
+      core::iter::empty::<&[u8]>(),
+      true,
+    )
+    .unwrap();
+
+    // 2. Empty iterator with normalise_empty = false emits zero-byte RDATA.
+    b.push_txt_record_raw(
+      RecordSection::Answer,
+      "empty._http._tcp.local.",
+      DnsClass::In.to_u16(),
+      120,
+      core::iter::empty::<&str>(),
+      false,
+    )
+    .unwrap();
+
+    // 3. Multi-segment streaming iterator (works with &str / &[u8] via AsRef<[u8]>).
+    let segs = ["txtvers=1", "", "path=/api"];
+    b.push_txt_record_raw(
+      RecordSection::Additional,
+      "svc._http._tcp.local.",
+      flush_in,
+      4500,
+      segs,
+      true,
+    )
+    .unwrap();
+
+    let len_before_errs = b.len();
+    let ans_before = b.header().answer_count();
+    let add_before = b.header().additional_count();
+
+    // 4. Segment > 255 bytes must fail with InvalidTxtSegmentLen and roll back atomically.
+    let too_long = [b'a'; 256];
+    let segs_bad: [&[u8]; 2] = [b"ok", &too_long];
+    assert_eq!(
+      b.push_txt_record_raw(
+        RecordSection::Additional,
+        "bad._http._tcp.local.",
+        DnsClass::In.to_u16(),
+        60,
+        segs_bad,
+        true,
+      ),
+      Err(EncodeError::InvalidTxtSegmentLen(256))
+    );
+    assert_eq!(b.len(), len_before_errs);
+    assert_eq!(b.header().answer_count(), ans_before);
+    assert_eq!(b.header().additional_count(), add_before);
+
+    // 5. Section ordering violation (Answer after Additional) must fail and roll back.
+    assert!(matches!(
+      b.push_txt_record_raw(
+        RecordSection::Answer,
+        "late._http._tcp.local.",
+        DnsClass::In.to_u16(),
+        60,
+        ["k=v"],
+        true,
+      ),
+      Err(EncodeError::SectionOrder(d))
+        if d.current() == Section::Additional && d.attempted() == Section::Answer
+    ));
+    assert_eq!(b.len(), len_before_errs);
+    assert_eq!(b.header().answer_count(), ans_before);
+    assert_eq!(b.header().additional_count(), add_before);
+
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert_eq!(view.answers().len(), 2);
+    assert_eq!(view.additional().len(), 1);
+
+    let mut answers = view.answers();
+    let a0 = answers.next().unwrap();
+    assert_eq!(a0.raw_rclass(), flush_in);
+    assert_eq!(a0.rdata(), &[0x00]);
+    let mut t0 = Txt::try_parse(a0.rdata()).unwrap().segments();
+    assert_eq!(t0.next(), Some(b"".as_slice()));
+    assert_eq!(t0.next(), None);
+
+    let a1 = answers.next().unwrap();
+    assert!(a1.rdata().is_empty());
+    assert_eq!(Txt::try_parse(a1.rdata()).unwrap().segments().next(), None);
+
+    let add0 = view.additional().next().unwrap();
+    let Rdata::Txt(txt) = add0.rdata_view().unwrap() else {
+      panic!("expected TXT RDATA");
+    };
+    let mut it = txt.segments();
+    assert_eq!(it.next(), Some(b"txtvers=1".as_slice()));
+    assert_eq!(it.next(), Some(b"".as_slice()));
+    assert_eq!(it.next(), Some(b"path=/api".as_slice()));
+    assert_eq!(it.next(), None);
+
+    // 6. Buffer overflow mid-stream rolls back cursor, header counts, and section cleanly.
+    let mut small = [0u8; 40];
+    let mut b2 =
+      MessageBuilder::<8>::try_new(&mut small, Header::response_for(&Header::query(0x1111)))
+        .unwrap();
+    let cp_len = b2.len();
+    let overflow = b2.push_txt_record_raw(
+      RecordSection::Answer,
+      "overflow.local.",
+      DnsClass::In.to_u16(),
+      10,
+      ["aaaaaaaaaa", "bbbbbbbbbb"],
+      true,
+    );
+    assert!(matches!(overflow, Err(EncodeError::BufferTooSmall(_))));
+    assert_eq!(b2.len(), cp_len);
+    assert_eq!(b2.header().answer_count(), 0);
+    // Because section rolled back to Question, pushing a Question still succeeds.
+    b2.push_question("ok.local.", ResourceType::Txt, DnsClass::In)
+      .unwrap();
+    let n2 = b2.finish().unwrap();
+    let v2 = MessageView::try_parse(&small[..n2]).unwrap();
+    assert_eq!(v2.questions().len(), 1);
+    assert_eq!(v2.answers().len(), 0);
+
+    // 7. Forwarding via BuilderCheckpoint / BuilderScope and post-TSIG rejection.
+    let mut out3 = [0u8; 256];
+    let mut b3 = MessageBuilder::<8>::try_new(&mut out3, Header::query(0x5555)).unwrap();
+    {
+      let mut cp = b3.checkpoint();
+      cp.push_txt_record_raw(
+        RecordSection::Answer,
+        "cp.local.",
+        DnsClass::In.to_u16(),
+        60,
+        ["a=1"],
+        true,
+      )
+      .unwrap();
+      cp.commit();
+    }
+    b3.try_with_checkpoint::<(), EncodeError, _>(|scope| {
+      scope.push_txt_record_raw(
+        RecordSection::Additional,
+        "scope.local.",
+        DnsClass::In.to_u16(),
+        60,
+        ["b=2"],
+        true,
+      )
+    })
+    .unwrap();
+    b3.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &crate::RdataWrite::Tsig(crate::TsigWrite::new(
+        "hmac-sha256.".into(),
+        1_700_000_000,
+        300,
+        &[0xAA, 0xBB],
+        0x5555,
+        crate::ResponseCode::NoError,
+        &[],
+      )),
+    )
+    .unwrap();
+    assert_eq!(
+      b3.push_txt_record_raw(
+        RecordSection::Additional,
+        "after-tsig.local.",
+        DnsClass::In.to_u16(),
+        60,
+        ["bad"],
+        true,
+      ),
+      Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+    );
+    let n3 = b3.finish().unwrap();
+    let v3 = MessageView::try_parse(&out3[..n3]).unwrap();
+    assert_eq!(v3.answers().len(), 1);
+    assert_eq!(v3.additional().len(), 2);
+    assert!(v3.tsig().unwrap().is_some());
+  }
+
+  #[cfg(feature = "std")]
+  #[test]
+  fn push_txt_record_raw_rolls_back_on_iterator_unwind() {
+    use core::net::Ipv4Addr;
+
+    struct PanickingSegments(u8);
+    impl Iterator for PanickingSegments {
+      type Item = &'static [u8];
+      fn next(&mut self) -> Option<Self::Item> {
+        let step = self.0;
+        self.0 = self.0.wrapping_add(1);
+        match step {
+          0 => Some(b"partial=1"),
+          _ => panic!("simulated iterator unwind"),
+        }
+      }
+    }
+
+    let mut out = [0u8; 256];
+    let mut b =
+      MessageBuilder::<16>::try_new(&mut out, Header::response_for(&Header::query(0x6161)))
+        .unwrap();
+    let len_before = b.len();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = b.push_txt_record_raw(
+        RecordSection::Answer,
+        "abandoned.local.",
+        DnsClass::In.to_u16(),
+        60,
+        PanickingSegments(0),
+        true,
+      );
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(b.len(), len_before);
+    assert_eq!(b.header().answer_count(), 0);
+
+    // Appending a replacement A record after unwind must yield a clean 1-answer message
+    // with zero trailing bytes and no abandoned TXT record.
+    b.push_record(
+      RecordSection::Answer,
+      "replacement.local.",
+      ResourceType::A,
+      DnsClass::In,
+      120,
+      &crate::RdataWrite::A(Ipv4Addr::new(192, 0, 2, 9)),
+    )
+    .unwrap();
+    let n = b.finish().unwrap();
+    let view = MessageView::try_parse(&out[..n]).unwrap();
+    assert!(view.trailing_bytes().is_empty());
+    assert_eq!(view.answers().len(), 1);
+    let rr = view.answers().next().unwrap();
+    assert_eq!(rr.rtype(), ResourceType::A);
+    assert!(matches!(
+      rr.rdata_view().unwrap(),
+      crate::Rdata::A(a) if a.addr() == Ipv4Addr::new(192, 0, 2, 9)
+    ));
+
+    // A panicking WireName implementation must leave builder section, counts, and cursor intact.
+    struct PanickingName;
+    impl crate::WireName for PanickingName {
+      fn collect_labels<'b>(
+        &'b self,
+        _scratch: &'b mut [u8; crate::constants::MAX_NAME_BYTES],
+        _out_labels: &mut [&'b [u8]; crate::constants::MAX_LABELS],
+      ) -> Result<usize, EncodeError> {
+        panic!("simulated WireName unwind")
+      }
+    }
+
+    let mut out2 = [0u8; 128];
+    let mut b2 = MessageBuilder::<8>::try_new(&mut out2, Header::query(0x6262)).unwrap();
+    assert!(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = b2.push_record(
+          RecordSection::Additional,
+          &PanickingName,
+          ResourceType::Tsig,
+          DnsClass::Any,
+          0,
+          &crate::RdataWrite::Tsig(crate::TsigWrite::new(
+            "hmac-sha256.".into(),
+            1_700_000_000,
+            300,
+            &[0xAA],
+            0x6262,
+            crate::ResponseCode::NoError,
+            &[],
+          )),
+        );
+      }))
+      .is_err()
+    );
+    // Section must still be Question and TSIG must NOT be marked present.
+    assert_eq!(b2.len(), 12);
+    b2.push_question("still-ok.example.", ResourceType::A, DnsClass::In)
+      .unwrap();
+    let n2 = b2.finish().unwrap();
+    let v2 = MessageView::try_parse(&out2[..n2]).unwrap();
+    assert_eq!(v2.questions().len(), 1);
+    assert!(v2.tsig().unwrap().is_none());
   }
 
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

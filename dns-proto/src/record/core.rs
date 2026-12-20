@@ -34,6 +34,32 @@ pub(crate) fn parse_character_string(
   Ok((value, rest))
 }
 
+/// Validates that `rdata_start..rdata_start+rdata_len` lies within `message`
+/// and returns `rdata_start + rdata_len`.
+#[inline]
+pub(crate) fn checked_rdata_bounds(
+  message: &[u8],
+  rdata_start: usize,
+  rdata_len: usize,
+) -> Result<usize, ParseError> {
+  if rdata_start > message.len() {
+    return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+      rdata_len,
+      rdata_start,
+      0,
+    )));
+  }
+  let rem = message.len().saturating_sub(rdata_start);
+  if rdata_len > rem {
+    return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
+      rdata_len,
+      rdata_start,
+      rem,
+    )));
+  }
+  Ok(rdata_start.saturating_add(rdata_len))
+}
+
 /// Parses a single domain name starting at `rdata_start + prefix_len` that must
 /// fill the remainder of `rdata_start..rdata_start+rdata_len` exactly.
 #[inline]
@@ -44,7 +70,7 @@ fn parse_exact_name<'a>(
   rdata_len: usize,
   min_pointer_target: u16,
 ) -> Result<NameRef<'a>, ParseError> {
-  let rdata_end = rdata_start.saturating_add(rdata_len);
+  let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
   let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
   let name_start = rdata_start.saturating_add(prefix_len);
   let rem_len = rdata_len.saturating_sub(prefix_len);
@@ -78,7 +104,7 @@ impl A {
   }
 
   /// Parses an exact 4-byte `A` RDATA slice.
-  pub(crate) fn try_parse(rdata: &[u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &[u8]) -> Result<Self, ParseError> {
     let Some(&octets) = rdata.first_chunk::<4>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         4,
@@ -118,7 +144,7 @@ impl Aaaa {
   }
 
   /// Parses an exact 16-byte `AAAA` RDATA slice.
-  pub(crate) fn try_parse(rdata: &[u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &[u8]) -> Result<Self, ParseError> {
     let Some(&octets) = rdata.first_chunk::<16>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         16,
@@ -151,7 +177,17 @@ pub struct Ns<'a> {
 }
 
 impl<'a> Ns<'a> {
-  pub(crate) fn try_parse(
+  /// Parses an `NS` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
@@ -176,7 +212,17 @@ pub struct Cname<'a> {
 }
 
 impl<'a> Cname<'a> {
-  pub(crate) fn try_parse(
+  /// Parses a `CNAME` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
@@ -201,7 +247,17 @@ pub struct Ptr<'a> {
 }
 
 impl<'a> Ptr<'a> {
-  pub(crate) fn try_parse(
+  /// Parses a `PTR` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
@@ -226,7 +282,17 @@ pub struct Dname<'a> {
 }
 
 impl<'a> Dname<'a> {
-  pub(crate) fn try_parse(
+  /// Parses a `DNAME` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
@@ -311,14 +377,24 @@ pub struct Soa<'a> {
 }
 
 impl<'a> Soa<'a> {
-  pub(crate) fn try_parse(
+  /// Parses an `SOA` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
     min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
-    let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
+    let timers_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
+    let rdata_prefix = message.get(..timers_end).unwrap_or(message);
     let (mname, n1) =
       NameRef::try_parse_with_min_target(rdata_prefix, rdata_start, min_pointer_target)?;
     if n1 > rdata_len {
@@ -342,7 +418,6 @@ impl<'a> Soa<'a> {
 
     let timers_start = rname_start.saturating_add(n2);
     let rem_timers = rem_after_n1.saturating_sub(n2);
-    let timers_end = rdata_start.saturating_add(rdata_len);
     let timers_slice = message.get(timers_start..timers_end).unwrap_or(&[]);
     let Some(
       &[
@@ -454,7 +529,9 @@ impl fmt::Debug for Hinfo<'_> {
 }
 
 impl<'a> Hinfo<'a> {
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  /// Parses an exact `HINFO` RDATA slice consisting of `CPU` and `OS`
+  /// `<character-string>` fields.
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let (cpu, rest) = parse_character_string(rdata, 0)?;
     let os_offset = 1usize.saturating_add(cpu.len());
     let (os, trailing) = parse_character_string(rest, os_offset)?;
@@ -488,13 +565,23 @@ pub struct Mx<'a> {
 }
 
 impl<'a> Mx<'a> {
-  pub(crate) fn try_parse(
+  /// Parses an `MX` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
     min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(&[p0, p1]) = rdata.first_chunk::<2>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -533,13 +620,23 @@ pub struct Srv<'a> {
 }
 
 impl<'a> Srv<'a> {
-  pub(crate) fn try_parse(
+  /// Parses an `SRV` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
     min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(&[p0, p1, w0, w1, pt0, pt1]) = rdata.first_chunk::<6>() else {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
@@ -745,6 +842,75 @@ mod tests {
     assert!(Txt::try_parse(b"").unwrap().is_empty());
     assert!(matches!(
       Txt::try_parse(b"\x05ab"),
+      Err(ParseError::BufferTooShort(_))
+    ));
+  }
+
+  #[test]
+  fn standalone_try_parse_detached_slices_and_bounds_checks() {
+    use crate::debug_probe::Rendered;
+
+    let wire_name = b"\x04host\x05local\x00";
+    let ptr = Ptr::try_parse(wire_name, 0, wire_name.len()).unwrap();
+    let ns = Ns::try_parse(wire_name, 0, wire_name.len()).unwrap();
+    let cname = Cname::try_parse(wire_name, 0, wire_name.len()).unwrap();
+    let dname = Dname::try_parse(wire_name, 0, wire_name.len()).unwrap();
+    let mut rendered = Rendered::empty();
+    ptr.target().write_presentation(&mut rendered).unwrap();
+    assert_eq!(rendered.as_str(), "host.local.");
+    assert_eq!(ns.target().eq_ignore_ascii_case(&ptr.target()), Ok(true));
+    assert_eq!(cname.target().eq_ignore_ascii_case(&ptr.target()), Ok(true));
+    assert_eq!(dname.target().eq_ignore_ascii_case(&ptr.target()), Ok(true));
+
+    // SRV detached uncompressed slice.
+    let srv_wire = b"\x00\x0a\x00\x14\x1f\x90\x04host\x05local\x00";
+    let srv = Srv::try_parse(srv_wire, 0, srv_wire.len()).unwrap();
+    assert_eq!(srv.priority(), 10);
+    assert_eq!(srv.weight(), 20);
+    assert_eq!(srv.port(), 8080);
+    assert_eq!(srv.target().eq_ignore_ascii_case(&ptr.target()), Ok(true));
+
+    // MX detached uncompressed slice.
+    let mx_wire = b"\x00\x05\x04host\x05local\x00";
+    let mx = Mx::try_parse(mx_wire, 0, mx_wire.len()).unwrap();
+    assert_eq!(mx.preference(), 5);
+    assert_eq!(mx.exchange().eq_ignore_ascii_case(&ptr.target()), Ok(true));
+
+    // SOA detached uncompressed slice.
+    let mut soa_wire = [0u8; 44];
+    soa_wire[..12].copy_from_slice(wire_name);
+    soa_wire[12..24].copy_from_slice(wire_name);
+    soa_wire[24..28].copy_from_slice(&1u32.to_be_bytes());
+    soa_wire[28..32].copy_from_slice(&3600u32.to_be_bytes());
+    soa_wire[32..36].copy_from_slice(&600u32.to_be_bytes());
+    soa_wire[36..40].copy_from_slice(&86400u32.to_be_bytes());
+    soa_wire[40..44].copy_from_slice(&300u32.to_be_bytes());
+    let soa = Soa::try_parse(&soa_wire, 0, soa_wire.len()).unwrap();
+    assert_eq!(soa.serial(), Serial::new(1));
+    assert_eq!(soa.refresh(), 3600);
+    assert_eq!(soa.retry(), 600);
+    assert_eq!(soa.expire(), 86400);
+    assert_eq!(soa.minimum(), 300);
+
+    // Out-of-bounds rdata_start / rdata_len must be rejected cleanly.
+    assert!(matches!(
+      Ptr::try_parse(wire_name, 0, wire_name.len() + 1),
+      Err(ParseError::BufferTooShort(_))
+    ));
+    assert!(matches!(
+      Ptr::try_parse(wire_name, wire_name.len() + 1, 0),
+      Err(ParseError::BufferTooShort(_))
+    ));
+    assert!(matches!(
+      Srv::try_parse(srv_wire, 0, srv_wire.len() + 1),
+      Err(ParseError::BufferTooShort(_))
+    ));
+    assert!(matches!(
+      Mx::try_parse(mx_wire, 0, mx_wire.len() + 1),
+      Err(ParseError::BufferTooShort(_))
+    ));
+    assert!(matches!(
+      Soa::try_parse(&soa_wire, 0, soa_wire.len() + 1),
       Err(ParseError::BufferTooShort(_))
     ));
   }

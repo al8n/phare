@@ -9,7 +9,7 @@ use crate::{
   rcode::ResponseCode,
   record::{
     NameInput,
-    core::parse_character_string,
+    core::{checked_rdata_bounds, parse_character_string},
     nsec::{TypeBitmap, encode_type_bitmap},
   },
   rtype::ResourceType,
@@ -51,7 +51,7 @@ impl<'a> Ds<'a> {
   }
 
   /// Parses a `DS` RDATA slice (`len >= 4`).
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[k0, k1, algorithm, digest_type], digest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Ds));
     };
@@ -128,12 +128,12 @@ impl fmt::Debug for Rrsig<'_> {
 impl<'a> Rrsig<'a> {
   /// Parses an `RRSIG` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
   /// inside `message`, rejecting compressed `Signer's Name` per RFC 4034 §3.1.7.
-  pub(crate) fn try_parse(
+  pub fn try_parse(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
     let Some(
@@ -370,7 +370,7 @@ impl<'a> Dnskey<'a> {
   }
 
   /// Parses a `DNSKEY` RDATA slice (`len >= 4`).
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[f0, f1, protocol, algorithm], public_key)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Dnskey));
     };
@@ -491,7 +491,7 @@ impl fmt::Debug for Nsec3<'_> {
 impl<'a> Nsec3<'a> {
   /// Parses and validates an `NSEC3` RDATA slice per RFC 5155 §3.2 (permitting
   /// an empty type bitmap for empty non-terminals per §7.1).
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[hash_algorithm, flags, i0, i1], rest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Nsec3));
     };
@@ -658,7 +658,7 @@ impl<'a> Nsec3Param<'a> {
   }
 
   /// Parses an exact-length `NSEC3PARAM` RDATA slice.
-  pub(crate) fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
+  pub fn try_parse(rdata: &'a [u8]) -> Result<Self, ParseError> {
     let Some((&[hash_algorithm, flags, i0, i1], rest)) = rdata.split_first_chunk::<4>() else {
       return Err(ParseError::MalformedRdata(ResourceType::Nsec3Param));
     };
@@ -738,12 +738,12 @@ impl fmt::Debug for Tsig<'_> {
 impl<'a> Tsig<'a> {
   /// Parses a `TSIG` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
   /// inside `message`, rejecting compressed `Algorithm Name` per RFC 8945 §4.2.
-  pub(crate) fn try_parse(
+  pub fn try_parse(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
   ) -> Result<Self, ParseError> {
-    let rdata_end = rdata_start.saturating_add(rdata_len);
+    let rdata_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
     let (algorithm_name, name_len) = NameRef::try_parse_uncompressed(rdata_prefix, rdata_start)?;
     if name_len > rdata_len {

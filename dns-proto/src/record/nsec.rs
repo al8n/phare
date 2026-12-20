@@ -2,8 +2,11 @@
 //! and `NSEC` resource record view ([`Nsec`], RFC 4034 §4).
 
 use crate::{
-  error::{BufferTooShortDetail, EncodeError, ParseError, TypeBitmapErrorReason},
+  error::{
+    BufferTooShortDetail, BufferTooSmallDetail, EncodeError, ParseError, TypeBitmapErrorReason,
+  },
   name::NameRef,
+  record::core::checked_rdata_bounds,
   rtype::ResourceType,
 };
 use core::{fmt, iter::FusedIterator};
@@ -123,6 +126,45 @@ impl<'a> TypeBitmap<'a> {
       byte_idx: 0,
       bit_idx: 0,
     }
+  }
+
+  /// Encodes an arbitrary (possibly unsorted or duplicated) slice of
+  /// [`ResourceType`]s across all 256 windows (`0..=65535`) into `out` using
+  /// 32 bytes of stack and zero heap allocation, returning total bytes written.
+  ///
+  /// Guarantees strictly ascending window blocks, non-empty blocks, and zero
+  /// trailing zero octets per RFC 4034 §4.1.2. When `out` is too small,
+  /// continues counting the full encoded length so
+  /// [`EncodeError::BufferTooSmall`] reports the exact required capacity in
+  /// one attempt.
+  pub fn encode_into(types: &[ResourceType], out: &mut [u8]) -> Result<usize, EncodeError> {
+    let mut pos = 0usize;
+    let mut overflow = false;
+    encode_type_bitmap(types, |chunk| {
+      let Some(end) = pos.checked_add(chunk.len()) else {
+        overflow = true;
+        pos = usize::MAX;
+        return Ok(());
+      };
+      if !overflow {
+        if let Some(dst) = out.get_mut(pos..end) {
+          if dst.len() == chunk.len() {
+            dst.copy_from_slice(chunk);
+          }
+        } else {
+          overflow = true;
+        }
+      }
+      pos = end;
+      Ok(())
+    })?;
+    if overflow {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        pos,
+        out.len(),
+      )));
+    }
+    Ok(pos)
   }
 }
 
@@ -270,14 +312,22 @@ impl fmt::Debug for Nsec<'_> {
 
 impl<'a> Nsec<'a> {
   /// Parses an `NSEC` record's `RDATA` at `rdata_start..rdata_start+rdata_len`
-  /// inside `message`.
-  pub(crate) fn try_parse(
+  /// inside `message` (or at `0..rdata.len()` for a detached uncompressed slice).
+  pub fn try_parse(
+    message: &'a [u8],
+    rdata_start: usize,
+    rdata_len: usize,
+  ) -> Result<Self, ParseError> {
+    Self::try_parse_with_min_target(message, rdata_start, rdata_len, 0)
+  }
+
+  pub(crate) fn try_parse_with_min_target(
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
     min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
-    let bm_end = rdata_start.saturating_add(rdata_len);
+    let bm_end = checked_rdata_bounds(message, rdata_start, rdata_len)?;
     let rdata_prefix = message.get(..bm_end).unwrap_or(message);
     let (next_domain, name_len) =
       NameRef::try_parse_with_min_target(rdata_prefix, rdata_start, min_pointer_target)?;
@@ -314,7 +364,7 @@ impl<'a> Nsec<'a> {
 mod tests {
   use super::{TypeBitmap, encode_type_bitmap};
   use crate::{
-    error::{EncodeError, ParseError, TypeBitmapErrorReason},
+    error::{BufferTooSmallDetail, EncodeError, ParseError, TypeBitmapErrorReason},
     rtype::ResourceType,
   };
 
@@ -474,5 +524,54 @@ mod tests {
         TypeBitmapErrorReason::Truncated
       ))
     );
+  }
+
+  #[test]
+  fn type_bitmap_encode_into_and_standalone_nsec_try_parse() {
+    use super::Nsec;
+
+    // Empty type slice encodes to zero bytes.
+    let mut out = [0xFFu8; 64];
+    assert_eq!(TypeBitmap::encode_into(&[], &mut out), Ok(0));
+
+    // Multi-window unsorted input matches V-BM1 byte-for-byte.
+    let expected: [u8; 37] = [
+      0x00, 0x06, 0x40, 0x01, 0x00, 0x00, 0x00, 0x03, 0x04, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20,
+    ];
+    let types = [
+      ResourceType::Unknown(1234),
+      ResourceType::Nsec,
+      ResourceType::A,
+      ResourceType::Rrsig,
+      ResourceType::Mx,
+      ResourceType::A,
+    ];
+    let n = TypeBitmap::encode_into(&types, &mut out).unwrap();
+    assert_eq!(&out[..n], &expected);
+
+    // Too-small output buffer reports the exact required total length in one attempt.
+    let mut tiny = [0u8; 10];
+    assert_eq!(
+      TypeBitmap::encode_into(&types, &mut tiny),
+      Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        expected.len(),
+        tiny.len()
+      )))
+    );
+
+    // Standalone Nsec::try_parse on detached uncompressed RDATA + out-of-bounds check.
+    let mut nsec_wire = [0u8; 12 + 37];
+    nsec_wire[..12].copy_from_slice(b"\x04host\x05local\x00");
+    nsec_wire[12..].copy_from_slice(&expected);
+    let nsec = Nsec::try_parse(&nsec_wire, 0, nsec_wire.len()).unwrap();
+    assert!(nsec.type_bitmap().contains(ResourceType::A));
+    assert!(nsec.type_bitmap().contains(ResourceType::Unknown(1234)));
+    assert!(!nsec.type_bitmap().contains(ResourceType::Aaaa));
+    assert!(matches!(
+      Nsec::try_parse(&nsec_wire, 0, nsec_wire.len() + 1),
+      Err(ParseError::BufferTooShort(_))
+    ));
   }
 }

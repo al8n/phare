@@ -1,5 +1,5 @@
 [workspace]
-members = ["dns-proto", "xtask"]
+members = ["dns-proto", "perf", "xtask"]
 exclude = ["dns-proto/fuzz"]
 resolver = "3"
 
@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/al8n/phare"
 
 [workspace.dependencies]
+dns-proto = { version = "0.1.0", path = "dns-proto", default-features = false }
+cower = { version = "0.1", default-features = false }
 no-panic = "0.1"
 proptest = "1"
 
