@@ -14,7 +14,7 @@ pub use nsec::{Nsec, NsecTypes, TypeBitmap};
 use crate::{
   builder::{MessageBuilder, WireName},
   class::{DnsClass, MdnsClass},
-  constants::{MAX_LABELS, MAX_NAME_BYTES},
+  constants::{HEADER_SIZE, MAX_LABELS, MAX_NAME_BYTES},
   edns::OptRef,
   error::{
     BufferTooShortDetail, BufferTooSmallDetail, CanonicalRdataError, EncodeError, ParseError,
@@ -126,7 +126,25 @@ impl<'a> RecordRef<'a> {
   /// Parses one resource record starting at `offset` in `message`, returning
   /// `(RecordRef, bytes_consumed)`.
   pub fn try_parse(message: &'a [u8], offset: usize) -> Result<(Self, usize), ParseError> {
-    let (name, name_len) = NameRef::try_parse(message, offset)?;
+    Self::try_parse_with_min_target(message, offset, 0)
+  }
+
+  /// Parses one resource record inside a full DNS message where compression
+  /// pointers must target offsets at or after [`HEADER_SIZE`].
+  pub(crate) fn try_parse_in_message(
+    message: &'a [u8],
+    offset: usize,
+  ) -> Result<(Self, usize), ParseError> {
+    #[allow(clippy::cast_possible_truncation)]
+    Self::try_parse_with_min_target(message, offset, HEADER_SIZE as u16)
+  }
+
+  fn try_parse_with_min_target(
+    message: &'a [u8],
+    offset: usize,
+    min_pointer_target: u16,
+  ) -> Result<(Self, usize), ParseError> {
+    let (name, name_len) = NameRef::try_parse_with_min_target(message, offset, min_pointer_target)?;
     let fixed_start = offset.saturating_add(name_len);
     let tail = message.get(fixed_start..).unwrap_or(&[]);
     let Some(&[t0, t1, c0, c1, ttl0, ttl1, ttl2, ttl3, l0, l1]) = tail.first_chunk::<10>() else {
@@ -226,19 +244,50 @@ impl<'a> RecordRef<'a> {
     let start = usize::from(self.rdata_start);
     let len = usize::from(self.rdlength);
     let raw = self.rdata();
+    let min_ptr = self.name.min_pointer_target();
     match self.rtype {
       ResourceType::A => Ok(Rdata::A(A::try_parse(raw)?)),
       ResourceType::Aaaa => Ok(Rdata::Aaaa(Aaaa::try_parse(raw)?)),
-      ResourceType::Ns => Ok(Rdata::Ns(Ns::try_parse(self.message, start, len)?)),
-      ResourceType::Cname => Ok(Rdata::Cname(Cname::try_parse(self.message, start, len)?)),
-      ResourceType::Soa => Ok(Rdata::Soa(Soa::try_parse(self.message, start, len)?)),
-      ResourceType::Ptr => Ok(Rdata::Ptr(Ptr::try_parse(self.message, start, len)?)),
+      ResourceType::Ns => Ok(Rdata::Ns(Ns::try_parse(self.message, start, len, min_ptr)?)),
+      ResourceType::Cname => Ok(Rdata::Cname(Cname::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Soa => Ok(Rdata::Soa(Soa::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Ptr => Ok(Rdata::Ptr(Ptr::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
       ResourceType::Hinfo => Ok(Rdata::Hinfo(Hinfo::try_parse(raw)?)),
-      ResourceType::Mx => Ok(Rdata::Mx(Mx::try_parse(self.message, start, len)?)),
+      ResourceType::Mx => Ok(Rdata::Mx(Mx::try_parse(self.message, start, len, min_ptr)?)),
       ResourceType::Txt => Ok(Rdata::Txt(Txt::try_parse(raw)?)),
-      ResourceType::Srv => Ok(Rdata::Srv(Srv::try_parse(self.message, start, len)?)),
-      ResourceType::Dname => Ok(Rdata::Dname(Dname::try_parse(self.message, start, len)?)),
-      ResourceType::Nsec => Ok(Rdata::Nsec(Nsec::try_parse(self.message, start, len)?)),
+      ResourceType::Srv => Ok(Rdata::Srv(Srv::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Dname => Ok(Rdata::Dname(Dname::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
+      ResourceType::Nsec => Ok(Rdata::Nsec(Nsec::try_parse(
+        self.message,
+        start,
+        len,
+        min_ptr,
+      )?)),
       ResourceType::Opt => Ok(Rdata::Opt(OptRef::from_record(*self)?)),
       _ => Ok(Rdata::Other(raw)),
     }
@@ -341,8 +390,10 @@ impl<'a> RecordRef<'a> {
           sink.write_slice(self.message.get(rdata_start..cursor).unwrap_or(&[]))?;
 
           let mut name_buf = [0u8; MAX_NAME_BYTES];
+          let min_ptr = self.name.min_pointer_target();
           for _ in 0..layout.names() {
-            let (name, consumed) = NameRef::try_parse(rdata_prefix, cursor)?;
+            let (name, consumed) =
+              NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?;
             let next_cursor = cursor.saturating_add(consumed);
             if next_cursor > rdata_end {
               return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
@@ -381,7 +432,9 @@ impl<'a> RecordRef<'a> {
             cursor = next_cursor;
           }
 
-          let (replacement, consumed) = NameRef::try_parse(rdata_prefix, cursor)?;
+          let min_ptr = self.name.min_pointer_target();
+          let (replacement, consumed) =
+            NameRef::try_parse_with_min_target(rdata_prefix, cursor, min_ptr)?;
           let next_cursor = cursor.saturating_add(consumed);
           if next_cursor > rdata_end {
             return Err(CanonicalRdataError::Parse(ParseError::BufferTooShort(
@@ -1659,5 +1712,72 @@ mod tests {
       let written = priv_rr.write_canonical_rdata_into(form, &mut out).unwrap();
       assert_eq!(&out[..written], private_raw);
     }
+  }
+
+  #[test]
+  fn message_derived_names_reject_pointers_into_dns_header() {
+    // Direct CNAME pointer into transaction ID at offset 0.
+    let direct_msg: [u8; 27] = [
+      0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x61, 0x00,
+      0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x00,
+    ];
+    let view = MessageView::try_parse(&direct_msg).unwrap();
+    let rr = view.answers().next().unwrap();
+    let Rdata::Cname(cname) = rr.rdata_view().unwrap() else {
+      panic!("expected CNAME");
+    };
+    assert_eq!(
+      cname.target().validate(),
+      Err(ParseError::PointerIntoHeader(0))
+    );
+
+    let mut out = [0u8; 64];
+    assert_eq!(
+      rr.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::PointerIntoHeader(0)))
+    );
+    #[cfg(any(feature = "std", feature = "alloc"))]
+    {
+      let mut vec_out = std::vec::Vec::new();
+      assert_eq!(
+        rr.write_canonical_rdata_vec(CanonicalRdataForm::UNICAST_CANONICAL, &mut vec_out),
+        Err(ParseError::PointerIntoHeader(0))
+      );
+      assert!(vec_out.is_empty());
+    }
+
+    // Chained pointer: second answer CNAME -> first answer RDATA (offset 25) -> header offset 5.
+    let chained_msg: [u8; 42] = [
+      0x02, 0x41, 0x80, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+      // Answer 1 at 12: owner `a.` (12..15), CNAME, RDATA at 25: `0xC0 0x05`
+      0x01, 0x61, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x05,
+      // Answer 2 at 27: owner `b.` (27..30), CNAME, RDATA at 40: `0xC0 0x19` (offset 25)
+      0x01, 0x62, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x19,
+    ];
+    let cview = MessageView::try_parse(&chained_msg).unwrap();
+    let rr2 = cview.answers().nth(1).unwrap();
+    let Rdata::Cname(cname2) = rr2.rdata_view().unwrap() else {
+      panic!("expected CNAME");
+    };
+    assert_eq!(
+      cname2.target().validate(),
+      Err(ParseError::PointerIntoHeader(5))
+    );
+    assert_eq!(
+      rr2.write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out),
+      Err(CanonicalRdataError::Parse(ParseError::PointerIntoHeader(5)))
+    );
+
+    // Valid offset-12 pointer continues to work cleanly.
+    let valid_msg: [u8; 27] = [
+      0x12, 0x34, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x61, 0x00,
+      0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x0C,
+    ];
+    let vview = MessageView::try_parse(&valid_msg).unwrap();
+    let vrr = vview.answers().next().unwrap();
+    let n = vrr
+      .write_canonical_rdata_into(CanonicalRdataForm::UNICAST_CANONICAL, &mut out)
+      .unwrap();
+    assert_eq!(&out[..n], b"\x01a\x00");
   }
 }

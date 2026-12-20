@@ -42,12 +42,14 @@ fn parse_exact_name<'a>(
   rdata_start: usize,
   prefix_len: usize,
   rdata_len: usize,
+  min_pointer_target: u16,
 ) -> Result<NameRef<'a>, ParseError> {
   let rdata_end = rdata_start.saturating_add(rdata_len);
   let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
   let name_start = rdata_start.saturating_add(prefix_len);
   let rem_len = rdata_len.saturating_sub(prefix_len);
-  let (name, consumed) = NameRef::try_parse(rdata_prefix, name_start)?;
+  let (name, consumed) =
+    NameRef::try_parse_with_min_target(rdata_prefix, name_start, min_pointer_target)?;
   if consumed > rem_len {
     return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
       consumed, name_start, rem_len,
@@ -153,9 +155,10 @@ impl<'a> Ns<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, 0, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -177,9 +180,10 @@ impl<'a> Cname<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, 0, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -201,9 +205,10 @@ impl<'a> Ptr<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, 0, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -225,9 +230,10 @@ impl<'a> Dname<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     Ok(Self {
-      target: parse_exact_name(message, rdata_start, 0, rdata_len)?,
+      target: parse_exact_name(message, rdata_start, 0, rdata_len, min_pointer_target)?,
     })
   }
 
@@ -309,10 +315,12 @@ impl<'a> Soa<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     let rdata_end = rdata_start.saturating_add(rdata_len);
     let rdata_prefix = message.get(..rdata_end).unwrap_or(message);
-    let (mname, n1) = NameRef::try_parse(rdata_prefix, rdata_start)?;
+    let (mname, n1) =
+      NameRef::try_parse_with_min_target(rdata_prefix, rdata_start, min_pointer_target)?;
     if n1 > rdata_len {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         n1,
@@ -322,7 +330,8 @@ impl<'a> Soa<'a> {
     }
     let rname_start = rdata_start.saturating_add(n1);
     let rem_after_n1 = rdata_len.saturating_sub(n1);
-    let (rname, n2) = NameRef::try_parse(rdata_prefix, rname_start)?;
+    let (rname, n2) =
+      NameRef::try_parse_with_min_target(rdata_prefix, rname_start, min_pointer_target)?;
     if n2 > rem_after_n1 {
       return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
         n2,
@@ -483,6 +492,7 @@ impl<'a> Mx<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     let rdata_end = rdata_start.saturating_add(rdata_len);
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
@@ -493,7 +503,7 @@ impl<'a> Mx<'a> {
         rdata_len,
       )));
     };
-    let exchange = parse_exact_name(message, rdata_start, 2, rdata_len)?;
+    let exchange = parse_exact_name(message, rdata_start, 2, rdata_len, min_pointer_target)?;
     Ok(Self {
       preference: u16::from_be_bytes([p0, p1]),
       exchange,
@@ -527,6 +537,7 @@ impl<'a> Srv<'a> {
     message: &'a [u8],
     rdata_start: usize,
     rdata_len: usize,
+    min_pointer_target: u16,
   ) -> Result<Self, ParseError> {
     let rdata_end = rdata_start.saturating_add(rdata_len);
     let rdata = message.get(rdata_start..rdata_end).unwrap_or(&[]);
@@ -537,7 +548,7 @@ impl<'a> Srv<'a> {
         rdata_len,
       )));
     };
-    let target = parse_exact_name(message, rdata_start, 6, rdata_len)?;
+    let target = parse_exact_name(message, rdata_start, 6, rdata_len, min_pointer_target)?;
     Ok(Self {
       priority: u16::from_be_bytes([p0, p1]),
       weight: u16::from_be_bytes([w0, w1]),

@@ -427,7 +427,8 @@ fn wire_matches_suffix_for_case(
   suffix: &[&[u8]],
   case: NameCase,
 ) -> bool {
-  let Ok((nr, _)) = NameRef::try_parse(written, offset) else {
+  #[allow(clippy::cast_possible_truncation)]
+  let Ok((nr, _)) = NameRef::try_parse_with_min_target(written, offset, HEADER_SIZE as u16) else {
     return false;
   };
   let mut wire_labels = nr.labels_with_max_hops(MAX_POINTER_HOPS.saturating_sub(1));

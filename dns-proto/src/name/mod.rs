@@ -54,6 +54,7 @@ pub enum NameCase {
 pub struct NameRef<'a> {
   message: &'a [u8],
   start: u16,
+  min_pointer_target: u16,
 }
 
 impl fmt::Debug for NameRef<'_> {
@@ -78,7 +79,18 @@ impl<'a> NameRef<'a> {
   /// labels at the end of a domain name is replaced with a pointer to a prior
   /// occurance of the same name."
   pub fn try_parse(message: &'a [u8], offset: usize) -> Result<(Self, usize), ParseError> {
-    Self::try_parse_inner(message, offset, true)
+    Self::try_parse_inner(message, offset, true, 0)
+  }
+
+  /// Parses the inline wire representation of a domain name inside a full DNS
+  /// message where compression pointer targets must be at or after
+  /// `min_pointer_target` (typically [`crate::HEADER_SIZE`]).
+  pub(crate) fn try_parse_with_min_target(
+    message: &'a [u8],
+    offset: usize,
+    min_pointer_target: u16,
+  ) -> Result<(Self, usize), ParseError> {
+    Self::try_parse_inner(message, offset, true, min_pointer_target)
   }
 
   /// Parses an uncompressed wire domain name starting at `offset` in `message`,
@@ -91,13 +103,14 @@ impl<'a> NameRef<'a> {
     message: &'a [u8],
     offset: usize,
   ) -> Result<(Self, usize), ParseError> {
-    Self::try_parse_inner(message, offset, false)
+    Self::try_parse_inner(message, offset, false, 0)
   }
 
   fn try_parse_inner(
     message: &'a [u8],
     offset: usize,
     allow_compression: bool,
+    min_pointer_target: u16,
   ) -> Result<(Self, usize), ParseError> {
     if message.len() > MAX_MESSAGE_BYTES {
       return Err(ParseError::MessageTooLarge(message.len()));
@@ -123,6 +136,7 @@ impl<'a> NameRef<'a> {
           Self {
             message,
             start: offset as u16,
+            min_pointer_target,
           },
           consumed,
         ));
@@ -167,6 +181,7 @@ impl<'a> NameRef<'a> {
             Self {
               message,
               start: offset as u16,
+              min_pointer_target,
             },
             consumed,
           ));
@@ -184,7 +199,15 @@ impl<'a> NameRef<'a> {
     Self {
       message: wire,
       start: 0,
+      min_pointer_target: 0,
     }
+  }
+
+  /// Minimum permitted compression pointer target offset (`0` for standalone
+  /// names, [`crate::HEADER_SIZE`] for message-derived names).
+  #[inline]
+  pub(crate) const fn min_pointer_target(&self) -> u16 {
+    self.min_pointer_target
   }
 
   /// Byte offset within the backing message where this name begins.
@@ -243,6 +266,7 @@ impl<'a> NameRef<'a> {
       message: self.message,
       cursor: self.start,
       min_target: self.start,
+      min_pointer_target: self.min_pointer_target,
       segment_limit: None,
       hops_remaining: max_hops,
       wire_octets: 1,
@@ -514,6 +538,7 @@ pub struct NameLabels<'a> {
   message: &'a [u8],
   cursor: u16,
   min_target: u16,
+  min_pointer_target: u16,
   segment_limit: Option<u16>,
   hops_remaining: u8,
   wire_octets: u16,
@@ -647,6 +672,10 @@ impl<'a> NameLabels<'a> {
               target,
               self.min_target,
             ))));
+          }
+          if target < self.min_pointer_target {
+            self.done = true;
+            return Some(Err(ParseError::PointerIntoHeader(target)));
           }
           self.hops_remaining = self.hops_remaining.wrapping_sub(1);
           self.segment_limit = Some(self.min_target);

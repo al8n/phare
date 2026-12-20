@@ -74,7 +74,7 @@ impl<'a> MessageView<'a> {
     let mut cursor = HEADER_SIZE;
 
     for _ in 0..header.question_count() {
-      let (_, consumed) = QuestionRef::try_parse(buf, cursor)?;
+      let (_, consumed) = QuestionRef::try_parse_in_message(buf, cursor)?;
       cursor = cursor.saturating_add(consumed);
     }
     let answers_start = cursor;
@@ -82,7 +82,7 @@ impl<'a> MessageView<'a> {
     let mut opt = OptLocation::None;
 
     for _ in 0..header.answer_count() {
-      let (rr, consumed) = RecordRef::try_parse(buf, cursor)?;
+      let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt && opt == OptLocation::None {
         opt = OptLocation::WrongSection(Section::Answer);
       }
@@ -91,7 +91,7 @@ impl<'a> MessageView<'a> {
     let authority_start = cursor;
 
     for _ in 0..header.authority_count() {
-      let (rr, consumed) = RecordRef::try_parse(buf, cursor)?;
+      let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt && opt == OptLocation::None {
         opt = OptLocation::WrongSection(Section::Authority);
       }
@@ -101,7 +101,7 @@ impl<'a> MessageView<'a> {
 
     for _ in 0..header.additional_count() {
       let rr_start = cursor;
-      let (rr, consumed) = RecordRef::try_parse(buf, cursor)?;
+      let (rr, consumed) = RecordRef::try_parse_in_message(buf, cursor)?;
       if rr.rtype() == ResourceType::Opt {
         opt = match opt {
           OptLocation::None => OptLocation::At(rr_start),
@@ -196,7 +196,7 @@ impl<'a> MessageView<'a> {
       OptLocation::Duplicate => Err(ParseError::DuplicateOpt),
       OptLocation::WrongSection(sec) => Err(ParseError::OptInWrongSection(sec)),
       OptLocation::At(offset) => {
-        let (rr, _) = RecordRef::try_parse(self.message, offset)?;
+        let (rr, _) = RecordRef::try_parse_in_message(self.message, offset)?;
         if !rr.name().is_root() {
           return Err(ParseError::OptNonRootName);
         }
@@ -255,7 +255,7 @@ impl<'a> Iterator for Questions<'a> {
     if self.remaining == 0 {
       return None;
     }
-    let Ok((q, consumed)) = QuestionRef::try_parse(self.message, self.cursor) else {
+    let Ok((q, consumed)) = QuestionRef::try_parse_in_message(self.message, self.cursor) else {
       self.remaining = 0;
       return None;
     };
@@ -305,7 +305,7 @@ impl<'a> Iterator for Records<'a> {
     if self.remaining == 0 {
       return None;
     }
-    let Ok((rr, consumed)) = RecordRef::try_parse(self.message, self.cursor) else {
+    let Ok((rr, consumed)) = RecordRef::try_parse_in_message(self.message, self.cursor) else {
       self.remaining = 0;
       return None;
     };
