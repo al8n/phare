@@ -890,15 +890,26 @@ impl<'a> TsigWrite<'a> {
       other_data,
     }
   }
+
+  /// Numeric 16-bit TSIG `Error` wire code.
+  #[inline]
+  pub(crate) const fn error_code(&self) -> u16 {
+    self.error.to_u16()
+  }
 }
 
 /// Validates and encodes a [`TsigWrite`] into `builder` with uncompressed
-/// `algorithm_name` per RFC 8945 §4.2.
+/// `algorithm_name` per RFC 8945 §4.2 and §5.2.3.
 pub(crate) fn encode_tsig_write<const COMP_N: usize>(
   builder: &mut MessageBuilder<'_, COMP_N>,
   tsig: &TsigWrite<'_>,
 ) -> Result<(), EncodeError> {
   if tsig.time_signed > 0x0000_FFFF_FFFF_FFFF {
+    return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
+  }
+  let error_code = tsig.error.to_u16();
+  // RFC 8945 §5.2.3: BADTIME (18) MUST carry a 6-byte (48-bit) server timestamp in Other Data.
+  if error_code == ResponseCode::BadTime.to_u16() && tsig.other_data.len() != 6 {
     return Err(EncodeError::InvalidRdata(ResourceType::Tsig));
   }
   let Ok(mac_len) = u16::try_from(tsig.mac.len()) else {
@@ -914,7 +925,7 @@ pub(crate) fn encode_tsig_write<const COMP_N: usize>(
   builder.write_slice(&[t0, t1, t2, t3, t4, t5, f0, f1, m0, m1])?;
   builder.write_slice(tsig.mac)?;
   let [id0, id1] = tsig.original_id.to_be_bytes();
-  let [e0, e1] = tsig.error.to_u16().to_be_bytes();
+  let [e0, e1] = error_code.to_be_bytes();
   let [ol0, ol1] = other_len.to_be_bytes();
   builder.write_slice(&[id0, id1, e0, e1, ol0, ol1])?;
   builder.write_slice(tsig.other_data)
@@ -1019,9 +1030,10 @@ mod tests {
       ParseError::UnexpectedCompression(0)
     );
 
-    // Round-trip encode reproduces V-D3 byte-for-byte.
+    // Round-trip encode reproduces V-D3 byte-for-byte in a response (`QR = 1`).
     let mut msg = [0u8; 128];
-    let mut b = MessageBuilder::<8>::try_new(&mut msg, Header::query(0x1234)).unwrap();
+    let mut b =
+      MessageBuilder::<8>::try_new(&mut msg, Header::response_for(&Header::query(0x1234))).unwrap();
     b.push_record(
       RecordSection::Additional,
       "key.example.",
@@ -1264,5 +1276,126 @@ mod tests {
     let n = b.finish().unwrap();
     let view = MessageView::try_parse(&out[..n]).unwrap();
     assert_eq!(view.additional().count(), 2);
+
+    // BADTIME (18) and Unknown(18) require a 6-byte server timestamp in Other Data;
+    // failed writes roll back atomically so the builder remains usable.
+    let mut out2 = [0u8; 256];
+    let mut b2 =
+      MessageBuilder::<8>::try_new(&mut out2, Header::response_for(&Header::query(0x5678)))
+        .unwrap();
+    for code in [ResponseCode::BadTime, ResponseCode::Unknown(18)] {
+      for bad_other in [&[][..], &[1, 2, 3, 4, 5][..], &[1, 2, 3, 4, 5, 6, 7][..]] {
+        assert_eq!(
+          b2.push_record(
+            RecordSection::Additional,
+            "key.example.",
+            ResourceType::Tsig,
+            DnsClass::Any,
+            0,
+            &RdataWrite::Tsig(TsigWrite::new(
+              "hmac-sha256.".into(),
+              1_700_000_000,
+              300,
+              &[0xAA, 0xBB],
+              0x5678,
+              code,
+              bad_other,
+            )),
+          ),
+          Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+        );
+      }
+    }
+    // Builder rolled back cleanly: valid 6-byte BADTIME response now succeeds.
+    b2.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(TsigWrite::new(
+        "hmac-sha256.".into(),
+        1_700_000_000,
+        300,
+        &[0xAA, 0xBB],
+        0x5678,
+        ResponseCode::BadTime,
+        &[0x00, 0x00, 0x67, 0x63, 0x00, 0x01],
+      )),
+    )
+    .unwrap();
+    let n2 = b2.finish().unwrap();
+    let view2 = MessageView::try_parse(&out2[..n2]).unwrap();
+    let Rdata::Tsig(parsed_bt) = view2.additional().next().unwrap().rdata_view().unwrap() else {
+      panic!("expected TSIG");
+    };
+    assert_eq!(parsed_bt.error(), ResponseCode::BadTime);
+    assert_eq!(
+      parsed_bt.other_data(),
+      &[0x00, 0x00, 0x67, 0x63, 0x00, 0x01]
+    );
+
+    // Requests (`QR = 0`) cannot carry a non-zero TSIG Error (RFC 8945 §4.2).
+    let mut out3 = [0u8; 256];
+    let mut b3 = MessageBuilder::<8>::try_new(&mut out3, Header::query(0x9999)).unwrap();
+    b3.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(TsigWrite::new(
+        "hmac-sha256.".into(),
+        1_700_000_000,
+        300,
+        &[0xAA, 0xBB],
+        0x9999,
+        ResponseCode::BAD_SIG,
+        &[],
+      )),
+    )
+    .unwrap();
+    assert_eq!(
+      b3.finish(),
+      Err(EncodeError::InvalidRdata(ResourceType::Tsig))
+    );
+
+    // Setting `QR = 1` via `header_mut()` before `finish()` allows non-zero TSIG Error.
+    let mut out4 = [0u8; 256];
+    let mut b4 = MessageBuilder::<8>::try_new(&mut out4, Header::query(0x9999)).unwrap();
+    b4.push_record(
+      RecordSection::Additional,
+      "key.example.",
+      ResourceType::Tsig,
+      DnsClass::Any,
+      0,
+      &RdataWrite::Tsig(TsigWrite::new(
+        "hmac-sha256.".into(),
+        1_700_000_000,
+        300,
+        &[0xAA, 0xBB],
+        0x9999,
+        ResponseCode::BAD_SIG,
+        &[],
+      )),
+    )
+    .unwrap();
+    b4.header_mut().flags_mut().set_response(true);
+    assert!(b4.finish().is_ok());
+
+    // Standalone Tsig::try_parse remains lossless for BADTIME with empty other_data.
+    let raw_bt_empty: [u8; 21] = [
+      0x00, // alg "."
+      0x00, 0x00, 0x67, 0x63, 0x00, 0x00, // time_signed
+      0x01, 0x2C, // fudge 300
+      0x00, 0x00, // mac_size 0
+      0x12, 0x34, // original_id
+      0x00, 0x12, // error BADTIME (18)
+      0x00, 0x00, // other_len 0
+      0, 0, 0, 0,
+    ];
+    let lossless = Tsig::try_parse(&raw_bt_empty[..17], 0, 17).unwrap();
+    assert_eq!(lossless.error(), ResponseCode::BadTime);
+    assert!(lossless.other_data().is_empty());
   }
 }
